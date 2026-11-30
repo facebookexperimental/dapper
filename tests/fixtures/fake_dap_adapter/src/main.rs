@@ -13,6 +13,7 @@
 
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -43,6 +44,10 @@ struct Args {
     /// `launch`, empty `configuration`), to drive the headless child-session e2e.
     #[arg(long, default_value_t = false)]
     emit_start_debugging: bool,
+    /// Answer `disconnect` the way lldb-dap does: a `terminated` event first,
+    /// and the response this many milliseconds later, as the last message.
+    #[arg(long)]
+    disconnect_response_delay_ms: Option<u64>,
 }
 
 static SEQ: AtomicI64 = AtomicI64::new(1);
@@ -289,6 +294,12 @@ async fn main() -> Result<()> {
                 send_event(&mut stdout, "stopped", Some(stopped_body("step"))).await?;
             }
             "disconnect" | "terminate" => {
+                if command == "disconnect"
+                    && let Some(delay_ms) = args.disconnect_response_delay_ms
+                {
+                    send_event(&mut stdout, "terminated", None).await?;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
                 send_response(&mut stdout, request_seq, &command, None).await?;
                 break;
             }

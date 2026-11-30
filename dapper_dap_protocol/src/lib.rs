@@ -10,6 +10,7 @@ pub mod data_types;
 pub mod display;
 pub mod enums;
 pub mod events;
+pub mod oversized;
 pub mod protocol;
 pub mod requests;
 pub mod responses;

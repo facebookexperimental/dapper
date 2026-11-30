@@ -20,12 +20,18 @@ use tokio::io::AsyncReadExt;
 
 use crate::data_types::Seq;
 use crate::events::EventKind;
+use crate::oversized;
+use crate::oversized::DroppedMessage;
 use crate::requests::RequestCommand;
 use crate::responses::ResponseBody;
 
-/// Maximum allowed size for a single DAP message body (10 MB).
-/// Prevents unbounded memory allocation from a malicious or malformed Content-Length header.
-const MAX_DAP_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+/// Largest message body `read` parses (10 MiB). It reads past a longer one without keeping it.
+pub const MAX_DAP_MESSAGE_SIZE: u64 = 10 * 1024 * 1024;
+
+/// Largest message body `read` reads past (64 GiB) when it is over
+/// `MAX_DAP_MESSAGE_SIZE`, so the stream stays usable. A longer
+/// `Content-Length` more likely means a broken stream than a message.
+const MAX_SKIPPED_MESSAGE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Maximum length of a single DAP header line (8 KB).
 /// Prevents a peer from streaming bytes without a `\n` terminator and exhausting memory.
@@ -215,6 +221,10 @@ pub enum MessageType {
 pub enum ProtocolError {
     #[error("Invalid DAP message header: {0}")]
     HeaderParseError(String),
+    /// The message's body was over the size limit, so `read` read past it
+    /// without parsing it. The stream is still at a message boundary.
+    #[error("Dropped {0}: messages are limited to {MAX_DAP_MESSAGE_SIZE} bytes")]
+    MessageTooLarge(DroppedMessage),
     #[error("Decoding error: {0}")]
     DecodingError(#[from] Utf8Error),
     #[error("Serde error: {0}")]
@@ -250,7 +260,7 @@ impl Message {
         input_buffer: &mut R,
     ) -> ProtocolResult<Option<Self>> {
         let mut line_buffer = String::new();
-        let mut content_length: Option<usize> = None;
+        let mut content_length: Option<u64> = None;
         let mut header_count: usize = 0;
 
         // Read header lines until the blank separator line.
@@ -334,13 +344,19 @@ impl Message {
             ProtocolError::HeaderParseError("Missing Content-Length header".into())
         })?;
 
-        if content_length > MAX_DAP_MESSAGE_SIZE {
+        if content_length > MAX_SKIPPED_MESSAGE_SIZE {
             return Err(ProtocolError::HeaderParseError(format!(
                 "Content-Length {} exceeds maximum allowed size of {} bytes",
-                content_length, MAX_DAP_MESSAGE_SIZE
+                content_length, MAX_SKIPPED_MESSAGE_SIZE
             )));
         }
+        if content_length > MAX_DAP_MESSAGE_SIZE {
+            let dropped = oversized::read_past(input_buffer, content_length).await?;
+            return Err(ProtocolError::MessageTooLarge(dropped));
+        }
 
+        let content_length =
+            usize::try_from(content_length).expect("should fit: at most MAX_DAP_MESSAGE_SIZE");
         let mut content = vec![0; content_length];
         input_buffer.read_exact(&mut content).await?;
 

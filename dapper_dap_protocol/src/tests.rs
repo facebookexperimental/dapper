@@ -21,7 +21,11 @@ use crate::data_types::i64_from_value;
 use crate::enums::*;
 use crate::events::EventKindDiscriminants;
 use crate::events::*;
+use crate::oversized::DroppedKind;
+use crate::oversized::DroppedMessage;
 use crate::protocol::DapRequestRejected;
+use crate::protocol::Event;
+use crate::protocol::MAX_DAP_MESSAGE_SIZE;
 use crate::protocol::Message;
 use crate::protocol::MessageType;
 use crate::protocol::ProtocolError;
@@ -1708,12 +1712,10 @@ async fn test_wire_non_numeric_length() {
 }
 
 #[tokio::test]
-async fn test_wire_oversized_content_length() {
-    // Content-Length exceeds MAX_DAP_MESSAGE_SIZE (10 MB)
-    let data = b"Content-Length: 999999999\r\n\r\n{}";
+async fn test_wire_content_length_past_the_skip_limit_fails_without_reading() {
+    let data = b"Content-Length: 68719476737\r\n\r\n{}";
     let mut cursor = tokio::io::BufReader::new(&data[..]);
     let result = Message::read(&mut cursor).await;
-    assert!(result.is_err());
     match result.unwrap_err() {
         ProtocolError::HeaderParseError(msg) => {
             assert!(
@@ -1723,6 +1725,64 @@ async fn test_wire_oversized_content_length() {
             );
         }
         other => panic!("Expected HeaderParseError, got: {:?}", other),
+    }
+}
+
+/// The body of an `evaluate` response as lldb-dap writes it, keys sorted,
+/// with a result of `result_len` bytes.
+fn evaluate_response_body(result_len: usize) -> String {
+    format!(
+        r#"{{"body":{{"result":"{}","variablesReference":0}},"command":"evaluate","request_seq":7,"seq":9,"success":true,"type":"response"}}"#,
+        "x".repeat(result_len)
+    )
+}
+
+fn framed(body: &str) -> Vec<u8> {
+    format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+#[tokio::test]
+async fn test_wire_oversized_message_is_read_past() {
+    let body = evaluate_response_body(MAX_DAP_MESSAGE_SIZE as usize);
+    let next = Message::from(Event::new(EventKind::Terminated(None)))
+        .format()
+        .unwrap();
+    let data = [framed(&body), next].concat();
+    let mut cursor = tokio::io::BufReader::new(data.as_slice());
+
+    let dropped = match Message::read(&mut cursor).await {
+        Err(ProtocolError::MessageTooLarge(dropped)) => dropped,
+        other => panic!("Expected MessageTooLarge, got: {:?}", other),
+    };
+    let following = Message::read(&mut cursor).await.unwrap();
+
+    assert_eq!(
+        dropped,
+        DroppedMessage {
+            length: body.len() as u64,
+            kind: DroppedKind::Response {
+                request_seq: Seq(7),
+                command: "evaluate".to_owned(),
+            },
+        }
+    );
+    assert!(
+        matches!(&following, Some(Message::Event(e)) if e.event_name() == "terminated"),
+        "the message after a dropped one should read normally, got {following:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_wire_oversized_message_cut_short() {
+    let mut oversized = framed(&evaluate_response_body(MAX_DAP_MESSAGE_SIZE as usize));
+    oversized.truncate(oversized.len() - 1);
+    let mut cursor = tokio::io::BufReader::new(oversized.as_slice());
+
+    match Message::read(&mut cursor).await {
+        Err(ProtocolError::IoError(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        other => panic!("Expected an unexpected EOF, got: {:?}", other),
     }
 }
 

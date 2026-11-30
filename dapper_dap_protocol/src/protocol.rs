@@ -80,9 +80,10 @@ pub struct Response {
     pub body: ResponseBody,
 }
 
-/// The adapter answered a request with `success: false`: it received and
-/// understood the request but refused it, e.g. an lldb command that failed on
-/// its input. Distinct from Dapper failing to get an answer at all.
+/// A request was answered with `success: false`. Usually the adapter received
+/// and understood the request but refused it, e.g. an lldb command that failed
+/// on its input; it is also the answer when the adapter's own was too large for
+/// Dapper to read. Distinct from Dapper failing to get an answer at all.
 #[derive(Debug, Error)]
 #[error("{command} request failed: {message}")]
 pub struct DapRequestRejected {

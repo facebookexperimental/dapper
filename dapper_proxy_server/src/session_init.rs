@@ -32,6 +32,7 @@ use dapper_dap_protocol::data_types::Seq;
 use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::events::UnknownEvent;
 use dapper_dap_protocol::protocol as dap;
+use dapper_dap_protocol::protocol::ProtocolError;
 use dapper_dap_protocol::requests::DisconnectArguments;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_dap_protocol::requests::StartDebuggingRequestArguments;
@@ -487,7 +488,18 @@ impl SessionInitializer {
         &mut self,
         channel: &mut DuplexChannel,
     ) -> anyhow::Result<Option<dap::Message>> {
-        let msg = match channel.recv().await.context("Failed to receive message")? {
+        let received = loop {
+            match channel.recv().await {
+                // The stream is still at a message boundary. A dropped response
+                // fails its request at once, as the proxy does for its clients.
+                Err(ProtocolError::MessageTooLarge(dropped)) => match dropped.failed_response() {
+                    Some(response) => break Ok(Some(response.into())),
+                    None => warn!("Skipping {dropped}: it was over the size limit"),
+                },
+                received => break received,
+            }
+        };
+        let msg = match received.context("Failed to receive message")? {
             None => {
                 self.channel_closed = true;
                 return Ok(None);
@@ -1365,10 +1377,13 @@ mod tests {
 
     use dapper_config::DapperConfig;
     use dapper_dap_protocol::capabilities::Capabilities;
+    use dapper_dap_protocol::enums::StoppedReason;
     use dapper_dap_protocol::events::CapabilitiesEventBody;
     use dapper_dap_protocol::events::EventKind;
     use dapper_dap_protocol::events::ExitedEventBody;
     use dapper_dap_protocol::events::OutputEventBody;
+    use dapper_dap_protocol::events::StoppedEventBody;
+    use dapper_dap_protocol::protocol::MAX_DAP_MESSAGE_SIZE;
     use dapper_dap_protocol::requests::RequestCommand;
     use dapper_dap_protocol::requests::SetExceptionBreakpointsArguments;
     use dapper_dap_protocol::responses::ResponseBody;
@@ -1610,6 +1625,164 @@ mod tests {
         assert!(
             message.contains("initialize"),
             "the failure should name the failed step, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_receive_loop_skips_a_message_too_large_to_parse() {
+        let events = SharedBuf::default();
+        let (mut proxy, mut client) = DuplexChannel::in_memory(64 * 1024);
+        let oversized = dap::Event::new(EventKind::Output(OutputEventBody {
+            output: "x".repeat(usize::try_from(MAX_DAP_MESSAGE_SIZE + 1).unwrap()),
+            ..Default::default()
+        }));
+        let stopped = dap::Event::new(EventKind::Stopped(StoppedEventBody {
+            reason: StoppedReason::Breakpoint,
+            ..Default::default()
+        }));
+        let proxy_handle = tokio::spawn(async move {
+            for event in [
+                oversized,
+                stopped,
+                dap::Event::new(EventKind::Terminated(None)),
+            ] {
+                proxy.send(event.into()).await?;
+            }
+            anyhow::Ok(proxy)
+        });
+        let mut initializer =
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
+                .with_event_writer(EventWriter::Writer(Box::new(events.clone())));
+
+        initializer
+            .receive_messages_until_closed(&mut client)
+            .await
+            .expect("the session should end when the debuggee terminates");
+
+        proxy_handle.await.expect("proxy panicked").unwrap();
+        let stops: Vec<_> = json_lines(&events)
+            .into_iter()
+            .filter(|event| event["stage"] == "PROGRAM_STOPPED")
+            .map(|event| event["reason"].clone())
+            .collect();
+        assert_eq!(
+            stops,
+            ["breakpoint", "terminated"],
+            "the session should read on past the message too large to parse"
+        );
+    }
+
+    /// Which message `mock_backend_sending_oversized` sends over the size limit.
+    enum Oversized {
+        /// An `output` event before `initialized`.
+        Event,
+        /// The `launch` response.
+        LaunchResponse,
+    }
+
+    /// Mock backend that runs the launch handshake with one oversized message,
+    /// then ends the debuggee.
+    async fn mock_backend_sending_oversized(
+        mut channel: DuplexChannel,
+        oversized: Oversized,
+    ) -> anyhow::Result<()> {
+        let huge = "x".repeat(usize::try_from(MAX_DAP_MESSAGE_SIZE + 1).unwrap());
+        let mut launch_seq = None;
+        while let Some(dap::Message::Request(req)) = channel.recv().await? {
+            let replies: Vec<dap::Message> = match &req.command {
+                RequestCommand::Initialize(_) => vec![
+                    dap::Response {
+                        seq: 1.into(),
+                        request_seq: req.seq,
+                        success: true,
+                        message: None,
+                        body: ResponseBody::Initialize(Some(Capabilities {
+                            supports_configuration_done_request: Some(true),
+                            ..Default::default()
+                        })),
+                    }
+                    .into(),
+                ],
+                RequestCommand::Launch(_) => {
+                    launch_seq = Some(req.seq);
+                    let output = matches!(oversized, Oversized::Event).then(|| {
+                        dap::Event::new(EventKind::Output(OutputEventBody {
+                            output: huge.clone(),
+                            ..Default::default()
+                        }))
+                        .into()
+                    });
+                    let initialized = dap::Event::new(EventKind::Initialized(Default::default()));
+                    output.into_iter().chain([initialized.into()]).collect()
+                }
+                RequestCommand::ConfigurationDone(_) => {
+                    let Some(launch_seq) = launch_seq.take() else {
+                        anyhow::bail!("`configurationDone` came before `launch`");
+                    };
+                    vec![
+                        dap::Response {
+                            seq: 2.into(),
+                            request_seq: req.seq,
+                            success: true,
+                            message: None,
+                            body: ResponseBody::ConfigurationDone,
+                        }
+                        .into(),
+                        dap::Response {
+                            seq: 3.into(),
+                            request_seq: launch_seq,
+                            success: true,
+                            message: matches!(oversized, Oversized::LaunchResponse)
+                                .then(|| huge.clone()),
+                            body: ResponseBody::Launch,
+                        }
+                        .into(),
+                        dap::Event::new(EventKind::Terminated(None)).into(),
+                    ]
+                }
+                _ => vec![],
+            };
+            for reply in replies {
+                channel.send(reply).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handshake_skips_a_message_too_large_to_parse() {
+        let (server, client) = DuplexChannel::in_memory(64 * 1024);
+        let backend_handle = tokio::spawn(mock_backend_sending_oversized(server, Oversized::Event));
+
+        SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
+            .with_timeout(Duration::from_secs(10))
+            .with_event_writer(EventWriter::Writer(Box::new(SharedBuf::default())))
+            .run(client)
+            .await
+            .expect("the handshake should read on past the oversized event");
+
+        backend_handle.await.expect("backend panicked").unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_a_launch_response_too_large_to_parse_fails_the_handshake_at_once() {
+        let (server, client) = DuplexChannel::in_memory(64 * 1024);
+        let backend_handle = tokio::spawn(mock_backend_sending_oversized(
+            server,
+            Oversized::LaunchResponse,
+        ));
+
+        let error = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
+            .with_timeout(Duration::from_secs(10))
+            .with_event_writer(EventWriter::Writer(Box::new(SharedBuf::default())))
+            .run(client)
+            .await
+            .expect_err("a dropped launch response should fail the handshake");
+
+        backend_handle.abort();
+        assert!(
+            format!("{error:#}").contains("so dapper dropped it"),
+            "the handshake should fail on the stand-in response, not wait out its timeout: {error:#}"
         );
     }
 

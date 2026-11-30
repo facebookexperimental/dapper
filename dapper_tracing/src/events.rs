@@ -3,9 +3,9 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Stable names for the outcome events Dapper emits, one per MCP tool call
-//! and one per debug session, so telemetry layers can select them by a
-//! structured field instead of matching log message text.
+//! Stable names for the events Dapper records in telemetry, such as the
+//! outcome of an MCP tool call or a debug session, so telemetry layers can
+//! select them by a structured field instead of matching log message text.
 //!
 //! Each outcome event carries a [`TelemetryEvent::field_name`] field whose
 //! value is the event's [`Display`] representation. Telemetry consumers persist
@@ -14,14 +14,15 @@
 
 use strum::Display;
 
-/// An MCP tool-call or debug-session outcome recorded in telemetry.
+/// An event Dapper records in telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 #[strum(serialize_all = "snake_case")]
 pub enum TelemetryEvent {
     /// An MCP tool call completed successfully.
     ToolCallSuccess,
     /// An MCP tool call ran but its result reported an error. When the debug
-    /// adapter rejected the tool's request, the event also carries
+    /// adapter rejected the tool's request, or answered it with more than
+    /// Dapper reads in a message, the event also carries
     /// `rejected_by_debugger = true`; when the session's access policy refused
     /// it, `denied_by_access_policy = true`.
     ToolCallError,
@@ -43,6 +44,11 @@ pub enum TelemetryEvent {
     /// A control-plane call presented an override token the session did not
     /// issue, and was held to the access policy.
     OverrideTokenRejected,
+    /// The proxy read past a message from the debug adapter that was over the
+    /// size limit, instead of parsing it. A dropped response is answered with
+    /// a failed one, so its request does not wait for it. The event carries
+    /// the message's `length` and what it was, as `kind`.
+    DapMessageDropped,
 }
 
 impl TelemetryEvent {

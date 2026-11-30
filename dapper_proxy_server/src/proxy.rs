@@ -19,6 +19,7 @@ use dapper_dap_protocol::protocol::ProtocolError;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_session::SessionId;
 use dapper_session::SessionStore;
+use dapper_tracing::events::TelemetryEvent;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -373,9 +374,22 @@ impl ProxyServer {
                 // Messages from backend process (debugger)
                 (read, result) = &mut backend_recv => {
                     backend_recv.set(recv_owned(read));
-                    match result? {
-                        Some(msg) => (msg, MessageSource::Backend),
-                        None => break, // Backend closed
+                    match result {
+                        Ok(Some(msg)) => (msg, MessageSource::Backend),
+                        Ok(None) => break, // Backend closed
+                        Err(ProtocolError::MessageTooLarge(dropped)) => {
+                            tracing::warn!(
+                                dapper_event = %TelemetryEvent::DapMessageDropped,
+                                length = dropped.length,
+                                kind = %dropped.kind,
+                                "Dropped {dropped} from the debug adapter: it was over the size limit"
+                            );
+                            let Some(response) = dropped.failed_response() else {
+                                continue;
+                            };
+                            (response.into(), MessageSource::Backend)
+                        }
+                        Err(e) => return Err(e.into()),
                     }
                 }
                 // Messages from EventChannel
@@ -558,16 +572,20 @@ mod tests {
     use dapper_dap_protocol::enums::StoppedReason;
     use dapper_dap_protocol::events::BreakpointEventBody;
     use dapper_dap_protocol::events::EventKind;
+    use dapper_dap_protocol::events::OutputEventBody;
     use dapper_dap_protocol::events::StoppedEventBody;
     use dapper_dap_protocol::protocol::Event;
+    use dapper_dap_protocol::protocol::MAX_DAP_MESSAGE_SIZE;
     use dapper_dap_protocol::protocol::Request;
     use dapper_dap_protocol::protocol::Response;
     use dapper_dap_protocol::requests::ContinueArguments;
+    use dapper_dap_protocol::requests::EvaluateArguments;
     use dapper_dap_protocol::requests::InitializeRequestArguments;
     use dapper_dap_protocol::requests::LaunchRequestArguments;
     use dapper_dap_protocol::requests::RequestCommand;
     use dapper_dap_protocol::requests::ReverseContinueArguments;
     use dapper_dap_protocol::responses::ContinueResponseBody;
+    use dapper_dap_protocol::responses::EvaluateResponseBody;
     use dapper_dap_protocol::responses::ResponseBody;
     use dapper_dap_protocol::responses::ThreadsResponseBody;
     use dapper_session::NavigateResult;
@@ -1199,6 +1217,180 @@ mod tests {
         assert!(
             timeout_result.is_err(),
             "Main client should not receive the secondary client's response"
+        );
+    }
+
+    fn over_the_message_limit() -> String {
+        "x".repeat(usize::try_from(MAX_DAP_MESSAGE_SIZE + 1).unwrap())
+    }
+
+    fn make_oversized_evaluate_response(request_seq: Seq) -> Message {
+        ok_response(
+            request_seq,
+            ResponseBody::Evaluate(EvaluateResponseBody {
+                result: over_the_message_limit(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn make_evaluate_request(seq: i64) -> Request {
+        let mut request = Request::new(RequestCommand::Evaluate(EvaluateArguments {
+            expression: "image dump objfile".to_owned(),
+            ..Default::default()
+        }));
+        request.seq = Seq(seq);
+        request
+    }
+
+    #[tokio::test]
+    async fn an_oversized_response_fails_its_control_plane_request() {
+        let mut tp = TestProxy::new();
+        let listener_payload = tp
+            .proxy_client
+            .send_message(make_evaluate_request(0).into())
+            .await
+            .unwrap();
+        let forwarded_seq = tp.expect_backend_request().await.seq;
+
+        tp.mock_backend
+            .send(make_oversized_evaluate_response(forwarded_seq))
+            .await
+            .unwrap();
+
+        let mut messages = listener_payload.messages;
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::client::helpers::wait_for_response(listener_payload.seq, &mut messages),
+        )
+        .await
+        .expect("the request should fail at once instead of waiting for the dropped answer")
+        .unwrap();
+        assert!(!response.success, "got {response:?}");
+        assert!(
+            response.error_message().contains("so dapper dropped it"),
+            "the failure should say why, got: {}",
+            response.error_message()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_response_fails_its_main_client_request_and_the_session_goes_on() {
+        let mut tp = TestProxy::new();
+        tp.main_client
+            .send(make_evaluate_request(10).into())
+            .await
+            .unwrap();
+        let forwarded_seq = tp.expect_backend_request().await.seq;
+
+        tp.mock_backend
+            .send(make_oversized_evaluate_response(forwarded_seq))
+            .await
+            .unwrap();
+        tp.mock_backend.send(make_stopped_event()).await.unwrap();
+
+        let Message::Response(failed) = tp.main_client.recv().await.unwrap().unwrap() else {
+            panic!("expected the failed evaluate response first");
+        };
+        assert_eq!(failed.request_seq, Seq(10));
+        assert!(!failed.success, "got {failed:?}");
+        let Message::Event(next) = tp.main_client.recv().await.unwrap().unwrap() else {
+            panic!("expected the adapter's next message");
+        };
+        assert_eq!(
+            next.event_name(),
+            "stopped",
+            "the proxy should keep forwarding after dropping a message"
+        );
+    }
+
+    /// Collects each event's rendered fields for assertion.
+    #[derive(Clone, Default)]
+    struct CapturedEvents(Arc<Mutex<Vec<String>>>);
+
+    impl CapturedEvents {
+        fn contains(&self, needles: &[&str]) -> bool {
+            self.0
+                .lock()
+                .expect("capture mutex is never poisoned in tests")
+                .iter()
+                .any(|event| needles.iter().all(|needle| event.contains(needle)))
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Visitor<'a>(&'a mut String);
+            impl tracing::field::Visit for Visitor<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    let _ = write!(self.0, "{}={:?} ", field.name(), value);
+                }
+            }
+
+            let mut rendered = String::new();
+            event.record(&mut Visitor(&mut rendered));
+            self.0
+                .lock()
+                .expect("capture mutex is never poisoned in tests")
+                .push(rendered);
+        }
+    }
+
+    // `set_default` is thread-local, and the proxy's tasks must share the thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_message_is_logged_with_its_length_and_kind() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let captured = CapturedEvents::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+        let mut tp = TestProxy::new();
+        tp.main_client
+            .send(make_evaluate_request(10).into())
+            .await
+            .unwrap();
+        let forwarded_seq = tp.expect_backend_request().await.seq;
+
+        tp.mock_backend
+            .send(make_oversized_evaluate_response(forwarded_seq))
+            .await
+            .unwrap();
+        tp.main_client.recv().await.unwrap().unwrap();
+
+        assert!(captured.contains(&[
+            "dapper_event=dap_message_dropped",
+            "kind=`evaluate` response",
+            "length=",
+        ]));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_event_is_dropped_and_the_session_goes_on() {
+        let mut tp = TestProxy::new();
+        let oversized = Event::new(EventKind::Output(OutputEventBody {
+            output: over_the_message_limit(),
+            ..Default::default()
+        }));
+
+        tp.mock_backend.send(oversized.into()).await.unwrap();
+        tp.mock_backend.send(make_stopped_event()).await.unwrap();
+
+        let Message::Event(next) = tp.main_client.recv().await.unwrap().unwrap() else {
+            panic!("expected the adapter's next event");
+        };
+        assert_eq!(
+            next.event_name(),
+            "stopped",
+            "the proxy should drop the oversized event and keep forwarding"
         );
     }
 

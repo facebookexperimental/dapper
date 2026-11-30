@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use dapper_dap_protocol::protocol::MAX_DAP_MESSAGE_SIZE;
 use dapper_e2e_support::ProgressEvent;
 use dapper_e2e_support::generate_test_scope_id;
 use dapper_e2e_support::parse_progress_event;
@@ -179,5 +180,57 @@ async fn a_disconnect_gets_the_response_the_adapter_sends_after_terminated() -> 
         status.success(),
         "the proxy should exit cleanly, got {status:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_response_fails_its_request_and_the_session_goes_on() -> anyhow::Result<()> {
+    let scope_id = generate_test_scope_id("headless-oversized-response");
+    let config = headless_config(SpawnConfig::Stdio(StdioSpawnConfig {
+        cmd: adapter_path()?,
+        args: vec![
+            "--evaluate-result-bytes".to_owned(),
+            (MAX_DAP_MESSAGE_SIZE + 1).to_string(),
+        ],
+        new_session: true,
+    }))?;
+    let (mut proxy, _config_file, _adapter_log) =
+        spawn_proxy_from_config(&config, &scope_id).await?;
+    let events = events_until_ready(&mut proxy).await?;
+    let control_port = events
+        .iter()
+        .find_map(|event| match event {
+            ProgressEvent::DapperReady { control_port, .. } => Some(control_port.to_string()),
+            _ => None,
+        })
+        .with_context(|| format!("DAPPER_READY should precede SESSION_READY, got {events:?}"))?;
+
+    let eval = run_debug_command(
+        Some(scope_id.clone()),
+        &[
+            "--control-port",
+            &control_port,
+            "eval",
+            "image dump objfile",
+        ],
+    )
+    .await?;
+    let threads = run_debug_command(
+        Some(scope_id),
+        &["--control-port", &control_port, "threads"],
+    )
+    .await?;
+
+    assert!(
+        !eval.success && eval.stderr.contains("so dapper dropped it"),
+        "the eval should fail saying its response was too large, stderr: {}",
+        eval.stderr
+    );
+    assert!(
+        threads.success,
+        "the session should go on after the dropped response, stderr: {}",
+        threads.stderr
+    );
+    proxy.kill().await?;
     Ok(())
 }

@@ -21,6 +21,7 @@ pub use client::ProxyClient;
 pub use dapper_event::ControlPlaneStatus;
 pub use dapper_event::DapperEvent;
 pub use debug_session_tracker::DebugSessionTracker;
+pub use debug_session_tracker::SessionDisconnect;
 pub use proxy::ProxyServer;
 pub use session_init::ChildSpawnRequest;
 pub use session_init::EventWriter;

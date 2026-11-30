@@ -40,6 +40,7 @@ use dapper_session::SessionStore;
 use dapper_session::session_type_from_args;
 #[cfg(test)]
 use execution_state::ExecutionState;
+use tokio::sync::watch;
 use tracker_inner::DebugSessionTrackerInner;
 
 use crate::dapper_event::DapperEvent;
@@ -66,6 +67,17 @@ pub struct DebugSessionTracker {
     /// (with a warning) and other-session discovery is empty.
     sessions: Option<SessionStore>,
     inner: Arc<Mutex<DebugSessionTrackerInner>>,
+    disconnect: watch::Sender<SessionDisconnect>,
+}
+
+/// Whether any client has sent the adapter a `disconnect` request, and
+/// whether the adapter has answered the first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDisconnect {
+    NotSent,
+    /// Sent with this backend seq, not answered yet.
+    Sent(Seq),
+    Answered,
 }
 
 impl DebugSessionTracker {
@@ -90,7 +102,14 @@ impl DebugSessionTracker {
             config,
             sessions,
             inner,
+            disconnect: watch::Sender::new(SessionDisconnect::NotSent),
         }
+    }
+
+    /// Follows whether a client has sent the adapter `disconnect`, and
+    /// whether the adapter has answered it.
+    pub fn session_disconnect(&self) -> watch::Receiver<SessionDisconnect> {
+        self.disconnect.subscribe()
     }
 
     /// Set the parent session id (the proxy that spawned this one as a child).
@@ -149,6 +168,18 @@ impl DebugSessionTracker {
     }
 
     pub(crate) fn track_execution_request_to_backend(&self, request: &Request) {
+        // A `disconnect` that is part of a restart does not end the session.
+        if let RequestCommand::Disconnect(args) = &request.command
+            && args.as_ref().and_then(|args| args.restart) != Some(true)
+        {
+            self.disconnect.send_if_modified(|disconnect| {
+                let first = *disconnect == SessionDisconnect::NotSent;
+                if first {
+                    *disconnect = SessionDisconnect::Sent(request.seq);
+                }
+                first
+            });
+        }
         self.with_inner(|inner| inner.execution_state.track_request(request));
     }
 
@@ -200,6 +231,15 @@ impl DebugSessionTracker {
     }
 
     pub(crate) fn track_execution_response_from_backend(&self, response: &Response) {
+        if response.command_name() == "disconnect" {
+            self.disconnect.send_if_modified(|disconnect| {
+                let answers = *disconnect == SessionDisconnect::Sent(response.request_seq);
+                if answers {
+                    *disconnect = SessionDisconnect::Answered;
+                }
+                answers
+            });
+        }
         self.with_inner(|inner| {
             inner
                 .execution_state
@@ -586,6 +626,7 @@ mod tests {
     use dapper_dap_protocol::protocol::Request;
     use dapper_dap_protocol::protocol::Response;
     use dapper_dap_protocol::requests::ContinueArguments;
+    use dapper_dap_protocol::requests::DisconnectArguments;
     use dapper_dap_protocol::requests::RequestCommand;
     use dapper_dap_protocol::requests::ReverseContinueArguments;
     use dapper_dap_protocol::requests::SetBreakpointsArguments;
@@ -605,6 +646,64 @@ mod tests {
 
     fn test_tracker() -> DebugSessionTracker {
         test_tracker_with_id("test-session".into())
+    }
+
+    #[test]
+    fn session_disconnect_follows_the_first_disconnect_until_answered() {
+        let tracker = test_tracker();
+        let session_disconnect = tracker.session_disconnect();
+        let request = |seq: i64, command| Request {
+            seq: Seq(seq),
+            command,
+        };
+        let response = |request_seq: i64, body| Response {
+            seq: Seq(100),
+            request_seq: Seq(request_seq),
+            success: true,
+            message: None,
+            body,
+        };
+
+        tracker.track_execution_request_to_backend(&request(1, RequestCommand::Threads));
+        tracker.track_execution_request_to_backend(&request(
+            4,
+            RequestCommand::Disconnect(Some(DisconnectArguments {
+                restart: Some(true),
+                ..Default::default()
+            })),
+        ));
+        assert_eq!(
+            *session_disconnect.borrow(),
+            SessionDisconnect::NotSent,
+            "neither another request nor a restart's disconnect ends the session"
+        );
+
+        tracker.track_execution_request_to_backend(&request(2, RequestCommand::Disconnect(None)));
+        tracker.track_execution_request_to_backend(&request(3, RequestCommand::Disconnect(None)));
+        tracker.track_execution_response_from_backend(&response(3, ResponseBody::Disconnect));
+        assert_eq!(
+            *session_disconnect.borrow(),
+            SessionDisconnect::Sent(Seq(2)),
+            "only the answer to the first disconnect counts"
+        );
+
+        // lldb-dap's answer when it cannot detach from a core.
+        let failed: Response = serde_json::from_value(serde_json::json!({
+            "seq": 101,
+            "type": "response",
+            "request_seq": 2,
+            "command": "disconnect",
+            "success": false,
+            "message": "elf-core does not support detaching from processes",
+            "body": {"error": {"id": 1, "format": "elf-core does not support detaching from processes"}},
+        }))
+        .expect("lldb-dap's failed disconnect answer should parse");
+        tracker.track_execution_response_from_backend(&failed);
+        assert_eq!(
+            *session_disconnect.borrow(),
+            SessionDisconnect::Answered,
+            "a failed answer answers the disconnect too"
+        );
     }
 
     #[test]

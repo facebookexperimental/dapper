@@ -32,6 +32,7 @@ use dapper_dap_protocol::data_types::Seq;
 use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::events::UnknownEvent;
 use dapper_dap_protocol::protocol as dap;
+use dapper_dap_protocol::requests::DisconnectArguments;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_dap_protocol::requests::StartDebuggingRequestArguments;
 use dapper_dap_protocol::responses::ResponseBody;
@@ -52,6 +53,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
@@ -62,6 +64,7 @@ use self::breakpoints::BreakpointGroups;
 pub(crate) use self::breakpoints::validate_exception_filter_ids;
 use crate::dapper_event::ControlPlaneStatus;
 use crate::dapper_event::DapperEvent;
+use crate::debug_session_tracker::SessionDisconnect;
 use crate::transport::DuplexChannel;
 
 /// Default timeout for each wait in the DAP initialization handshake;
@@ -80,6 +83,10 @@ const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// stay quiet for a long time — so it only trips on a genuinely wedged adapter.
 const DEFAULT_RECEIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// How long a session whose debuggee ended waits, after `disconnect`, for the
+/// adapter to answer it or exit.
+const DEFAULT_SESSION_END_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The adapter finished the handshake but then sent no DAP message within the
 /// receive idle timeout. A distinct type so callers can tell a wedged session
 /// from a failed handshake without parsing the message.
@@ -89,8 +96,9 @@ pub struct SessionHungError {
     pub timeout: Duration,
 }
 
-/// How long a handshake that failed on a closed channel waits for the adapter's
-/// exit status, which can land after the channel closes.
+/// How long to wait for what can land after the adapter answered
+/// `disconnect`, exited or closed the channel: its last messages, the proxy's
+/// answers to its clients, or its exit status.
 const ADAPTER_EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// Status of an initialization stage.
@@ -306,6 +314,10 @@ pub struct SessionInitializer {
     /// Idle timeout for the post-init receive loop; see
     /// `DEFAULT_RECEIVE_IDLE_TIMEOUT`.
     receive_idle_timeout: Duration,
+    /// See `DEFAULT_SESSION_END_TIMEOUT`.
+    session_end_timeout: Duration,
+    /// Whether the adapter has been sent `disconnect` and has answered it.
+    session_disconnect: watch::Receiver<SessionDisconnect>,
     /// Time when initialization started, for progress reporting.
     start_time: Option<Instant>,
     event_writer: EventWriter,
@@ -340,7 +352,12 @@ struct OwnPolicy {
 }
 
 impl SessionInitializer {
-    pub fn new(config: DebugSessionConfig) -> Self {
+    /// `session_disconnect` is the proxy's
+    /// [`DebugSessionTracker::session_disconnect`](crate::DebugSessionTracker::session_disconnect).
+    pub fn new(
+        config: DebugSessionConfig,
+        session_disconnect: watch::Receiver<SessionDisconnect>,
+    ) -> Self {
         let timeout = config
             .init_timeout_secs
             .map(Duration::from_secs)
@@ -352,6 +369,8 @@ impl SessionInitializer {
             debug_response_received: false,
             timeout,
             receive_idle_timeout: DEFAULT_RECEIVE_IDLE_TIMEOUT,
+            session_end_timeout: DEFAULT_SESSION_END_TIMEOUT,
+            session_disconnect,
             start_time: None,
             event_writer: EventWriter::stdout(),
             adapter_pid: None,
@@ -374,6 +393,12 @@ impl SessionInitializer {
     #[cfg(test)]
     fn with_receive_idle_timeout(mut self, timeout: Duration) -> Self {
         self.receive_idle_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_session_end_timeout(mut self, timeout: Duration) -> Self {
+        self.session_end_timeout = timeout;
         self
     }
 
@@ -778,8 +803,10 @@ impl SessionInitializer {
     }
 
     /// Run the DAP handshake, then receive messages until the debuggee exits or
-    /// terminates or the channel closes. Fails if the handshake fails, or if the
-    /// adapter then stays silent for the receive idle timeout.
+    /// terminates or the channel closes. A session whose debuggee ended then
+    /// makes sure the adapter was sent `disconnect` and waits for the adapter
+    /// to finish. Fails if the handshake fails, or if the adapter then stays
+    /// silent for the receive idle timeout.
     ///
     /// Per DAP spec, the handshake is:
     /// 1. Send initialize request, wait for response
@@ -1259,9 +1286,76 @@ impl SessionInitializer {
                 }
             }
         }
-        debug!("Debuggee ended, init client exiting");
+        debug!("Debuggee ended, ending the session");
+        self.end_session(channel).await;
         Ok(())
     }
+
+    /// End the session the way a DAP client does once the debuggee is gone:
+    /// within `session_end_timeout`, send `disconnect` unless a client already
+    /// has and wait for the adapter to answer the first one or to exit, then
+    /// keep reading for `ADAPTER_EXIT_GRACE`, even once the channel
+    /// closes. Either the answer or the exit ends the wait, since an adapter
+    /// may exit only once its client closes, or leave the channel open after
+    /// it exits. What is read meanwhile is dropped unhandled: a reverse
+    /// request gets no answer and an event is not reported.
+    async fn end_session(&mut self, channel: &mut DuplexChannel) {
+        let timeout = self.session_end_timeout;
+        let wait_deadline = tokio::time::Instant::now() + timeout;
+        if *self.session_disconnect.borrow() == SessionDisconnect::NotSent {
+            let disconnect = dap::Request::new(RequestCommand::Disconnect(Some(
+                DisconnectArguments::default(),
+            )));
+            let sent = tokio::time::timeout_at(wait_deadline, self.send(channel, disconnect)).await;
+            if !matches!(sent, Ok(Ok(_))) {
+                debug!("Not disconnecting: {sent:?}");
+            }
+        }
+        let mut session_disconnect = self.session_disconnect.clone();
+        let answered = async move {
+            let answer = session_disconnect
+                .wait_for(|disconnect| *disconnect == SessionDisconnect::Answered)
+                .await;
+            if answer.is_err() {
+                debug!("The proxy is gone, so no answer to `disconnect` is coming");
+            }
+        };
+        let adapter_exit = self.adapter_exit.take();
+        let exited = async move {
+            match adapter_exit {
+                Some(exit_status) => {
+                    let _ = exit_status.await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        // One read for the whole wait: `Message::read` is not cancel-safe.
+        let drained = read_until_closed(channel);
+        tokio::pin!(drained);
+        let waited = tokio::time::timeout_at(wait_deadline, async {
+            tokio::select! {
+                () = answered => true,
+                () = exited => true,
+                () = &mut drained => false,
+            }
+        })
+        .await;
+        let channel_open = waited.unwrap_or_else(|_| {
+            warn!("The debug adapter neither answered `disconnect` nor exited within {timeout:?}");
+            true
+        });
+
+        // The control plane may still be giving a client the adapter's answer.
+        let grace_deadline = tokio::time::Instant::now() + ADAPTER_EXIT_GRACE;
+        if channel_open {
+            let _ = tokio::time::timeout_at(grace_deadline, &mut drained).await;
+        }
+        tokio::time::sleep_until(grace_deadline).await;
+    }
+}
+
+async fn read_until_closed(channel: &mut DuplexChannel) {
+    while let Ok(Some(_)) = channel.recv().await {}
 }
 
 #[cfg(test)]
@@ -1269,9 +1363,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
 
+    use dapper_config::DapperConfig;
     use dapper_dap_protocol::capabilities::Capabilities;
     use dapper_dap_protocol::events::CapabilitiesEventBody;
     use dapper_dap_protocol::events::EventKind;
+    use dapper_dap_protocol::events::ExitedEventBody;
+    use dapper_dap_protocol::events::OutputEventBody;
     use dapper_dap_protocol::requests::RequestCommand;
     use dapper_dap_protocol::requests::SetExceptionBreakpointsArguments;
     use dapper_dap_protocol::responses::ResponseBody;
@@ -1279,8 +1376,14 @@ mod tests {
     use dapper_session::config::DebugRequest;
     use dapper_session::config::SpawnConfig;
     use dapper_session::config::StdioSpawnConfig;
+    use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::backend::Backend;
+    use crate::client::ClientId;
+    use crate::client::ListenerPayload;
+    use crate::client::ProxyClient;
+    use crate::proxy::ProxyServer;
 
     /// Protocol state for the mock backend
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1422,7 +1525,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend(server));
 
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(1));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(1));
         let result = initializer.run(client).await;
 
         // Check that both the client and mock succeeded
@@ -1449,7 +1553,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend(server));
 
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(1));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(1));
         let result = initializer.run(client).await;
 
         backend_handle.abort();
@@ -1488,7 +1593,7 @@ mod tests {
             server.send(response.into()).await
         });
 
-        let result = SessionInitializer::new(launch_config(vec![], false))
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .with_timeout(Duration::from_secs(2))
             .with_event_writer(EventWriter::Writer(Box::new(events.clone())))
             .run(client)
@@ -1555,7 +1660,7 @@ mod tests {
         let minimal = Policy::try_new(dapper_access::Preset::Minimal.operations())
             .expect("a preset is a whole policy");
         let ready = dapper_ready_of(
-            SessionInitializer::new(launch_config(vec![], false))
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
                 .with_policy(SessionId::new("session-1"), minimal),
             "session-1",
         );
@@ -1572,7 +1677,7 @@ mod tests {
     #[test]
     fn test_dapper_ready_without_a_policy_reports_none() {
         let ready = dapper_ready_of(
-            SessionInitializer::new(launch_config(vec![], false)),
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect()),
             "session-1",
         );
         assert_eq!(ready.get("access"), None, "got {ready}");
@@ -1585,7 +1690,7 @@ mod tests {
             .expect("a preset is a whole policy");
         let token: OverrideToken = "d34db33f".parse().expect("hex digits are a valid token");
         let ready = dapper_ready_of(
-            SessionInitializer::new(launch_config(vec![], false))
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
                 .with_policy(SessionId::new("session-1"), minimal)
                 .with_override_token(token),
             "backend-session",
@@ -1610,7 +1715,7 @@ mod tests {
         let minimal = Policy::try_new(dapper_access::Preset::Minimal.operations())
             .expect("a preset is a whole policy");
         let ready = dapper_ready_of(
-            SessionInitializer::new(launch_config(vec![], false))
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
                 .with_policy(SessionId::new("session-1"), minimal)
                 .with_override_token(token),
             "session-1",
@@ -1621,7 +1726,8 @@ mod tests {
     #[tokio::test]
     async fn test_adapter_started_is_the_first_event() {
         let events = events_of_a_successful_handshake(
-            SessionInitializer::new(launch_config(vec![], false)).with_adapter_pid(4711),
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
+                .with_adapter_pid(4711),
         )
         .await;
 
@@ -1639,9 +1745,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_adapter_started_without_an_adapter_pid() {
-        let events =
-            events_of_a_successful_handshake(SessionInitializer::new(launch_config(vec![], false)))
-                .await;
+        let events = events_of_a_successful_handshake(SessionInitializer::new(
+            launch_config(vec![], false),
+            untracked_disconnect(),
+        ))
+        .await;
 
         assert!(
             events
@@ -1660,7 +1768,7 @@ mod tests {
             let _ = server.recv().await;
         });
 
-        let result = SessionInitializer::new(launch_config(vec![], false))
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .with_event_writer(EventWriter::Writer(Box::new(events.clone())))
             .with_adapter_exit(adapter_exit)
             .run(client)
@@ -1702,7 +1810,7 @@ mod tests {
         let (exit_status_tx, adapter_exit) = oneshot::channel();
         let _ = exit_status_tx.send(ExitStatus::from_raw(3 << 8));
 
-        SessionInitializer::new(launch_config(vec![], false))
+        SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .with_event_writer(EventWriter::Writer(Box::new(events.clone())))
             .with_adapter_exit(adapter_exit)
             .run(client)
@@ -1757,7 +1865,7 @@ mod tests {
         });
         let start = tokio::time::Instant::now();
 
-        let result = SessionInitializer::new(launch_config(vec![], false))
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .with_adapter_exit(adapter_exit)
             .run(client)
             .await;
@@ -1776,7 +1884,7 @@ mod tests {
         let backend_handle =
             tokio::spawn(async move { while let Ok(Some(_)) = server.recv().await {} });
 
-        let result = SessionInitializer::new(launch_config(vec![], false))
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .run(client)
             .await;
 
@@ -1798,7 +1906,7 @@ mod tests {
             let _ = server.recv().await;
         });
 
-        let result = SessionInitializer::new(launch_config(vec![], false))
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .run(client)
             .await;
 
@@ -1858,7 +1966,7 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend_answers_launch_before_initialized(server));
 
-        let result = SessionInitializer::new(launch_config(vec![], false))
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
             .with_timeout(Duration::from_secs(2))
             .run(client)
             .await;
@@ -1924,7 +2032,7 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend_hangs_after_initialize(server));
 
-        let initializer = SessionInitializer::new(config);
+        let initializer = SessionInitializer::new(config, untracked_disconnect());
         let start = std::time::Instant::now();
         let result = initializer.run(client).await;
         let elapsed = start.elapsed();
@@ -2051,7 +2159,7 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend_hangs_after_ready(server, false));
 
-        let initializer = SessionInitializer::new(config)
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
             .with_timeout(Duration::from_secs(2))
             .with_receive_idle_timeout(Duration::from_millis(200));
         let start = std::time::Instant::now();
@@ -2076,19 +2184,296 @@ mod tests {
         );
     }
 
+    /// A `session_disconnect` with no proxy behind it. Its watch is closed, so
+    /// a session that ends waits only `ADAPTER_EXIT_GRACE`.
+    fn untracked_disconnect() -> watch::Receiver<SessionDisconnect> {
+        watch::channel(SessionDisconnect::NotSent).1
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_terminated_during_handshake_ends_receive_loop() {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend_hangs_after_ready(server, true));
+        let (_proxy, session_disconnect) = watch::channel(SessionDisconnect::NotSent);
 
-        let initializer = SessionInitializer::new(launch_config(vec![], false))
-            .with_receive_idle_timeout(Duration::from_secs(3600));
+        let initializer = SessionInitializer::new(launch_config(vec![], false), session_disconnect)
+            .with_receive_idle_timeout(Duration::from_secs(3600))
+            .with_session_end_timeout(Duration::from_secs(1));
+        let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(5), initializer.run(client)).await;
 
         backend_handle.abort();
         assert!(
             matches!(result, Ok(Ok(()))),
             "a debuggee that ended during the handshake must end the receive loop, got: {result:?}"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "the session should wait for an adapter that stays connected before ending"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ending_session_bounds_sending_disconnect() {
+        // Too small for `disconnect` once the adapter stops reading.
+        let (server, client) = DuplexChannel::in_memory(64);
+        let backend_handle = tokio::spawn(mock_backend_hangs_after_ready(server, true));
+        let (_proxy, session_disconnect) = watch::channel(SessionDisconnect::NotSent);
+
+        let initializer = SessionInitializer::new(launch_config(vec![], false), session_disconnect)
+            .with_session_end_timeout(Duration::from_secs(1));
+        let result = tokio::time::timeout(Duration::from_secs(5), initializer.run(client)).await;
+
+        backend_handle.abort();
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "sending `disconnect` to a proxy that stopped reading should not outlast the session end timeout, got: {result:?}"
+        );
+    }
+
+    /// How `mock_adapter_ending_its_debuggee` ends the debuggee.
+    enum Ending {
+        /// Right after the handshake. Answer the `disconnect` that follows
+        /// 100 ms later, last, as lldb-dap does, then send one more event
+        /// 100 ms after that.
+        AnswerThenSendMore,
+        /// On a client's `disconnect`, once the handshake is done and the
+        /// test is told. Answer it 100 ms later, then fail on any other
+        /// `disconnect` until the channel closes.
+        OnAClientsDisconnect(oneshot::Sender<()>),
+        /// Right after the handshake. Report exiting on the `disconnect` that
+        /// follows, without answering it.
+        ExitUnanswered(oneshot::Sender<ExitStatus>),
+    }
+
+    /// Mock adapter that runs the launch handshake, then ends the debuggee as
+    /// `ending` says. Returns its channel, which stays open while the test
+    /// holds it, as fblldb's uploader holds lldb-dap's stdout open.
+    async fn mock_adapter_ending_its_debuggee(
+        mut channel: DuplexChannel,
+        ending: Ending,
+    ) -> anyhow::Result<DuplexChannel> {
+        let mut seq: Seq = 1.into();
+        let mut launch_seq = None;
+        loop {
+            let Some(dap::Message::Request(req)) = channel.recv().await? else {
+                anyhow::bail!("the channel closed during the handshake");
+            };
+            match &req.command {
+                RequestCommand::Initialize(_) => {
+                    let capabilities = Capabilities {
+                        supports_configuration_done_request: Some(true),
+                        ..Default::default()
+                    };
+                    let body = ResponseBody::Initialize(Some(capabilities));
+                    channel
+                        .send(response(&mut seq, req.seq, body).into())
+                        .await?;
+                }
+                RequestCommand::Launch(_) => {
+                    launch_seq = Some(req.seq);
+                    let initialized = EventKind::Initialized(Default::default());
+                    send_event(&mut channel, &mut seq, initialized).await?;
+                }
+                RequestCommand::ConfigurationDone(_) => {
+                    let Some(launch_seq) = launch_seq.take() else {
+                        anyhow::bail!("`configurationDone` came before `launch`");
+                    };
+                    for (request_seq, body) in [
+                        (req.seq, ResponseBody::ConfigurationDone),
+                        (launch_seq, ResponseBody::Launch),
+                    ] {
+                        channel
+                            .send(response(&mut seq, request_seq, body).into())
+                            .await?;
+                    }
+                    break;
+                }
+                other => anyhow::bail!("unexpected `{}` request", other.command_name()),
+            }
+        }
+
+        match ending {
+            Ending::AnswerThenSendMore => {
+                end_debuggee(&mut channel, &mut seq).await?;
+                let disconnect = next_disconnect(&mut channel).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let answer = response(&mut seq, disconnect, ResponseBody::Disconnect);
+                channel.send(answer.into()).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let output = OutputEventBody {
+                    output: "after the answer\n".to_owned(),
+                    ..Default::default()
+                };
+                send_event(&mut channel, &mut seq, EventKind::Output(output)).await?;
+            }
+            Ending::OnAClientsDisconnect(handshake_done) => {
+                let _ = handshake_done.send(());
+                let disconnect = next_disconnect(&mut channel).await?;
+                end_debuggee(&mut channel, &mut seq).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let answer = response(&mut seq, disconnect, ResponseBody::Disconnect);
+                channel.send(answer.into()).await?;
+                while let Some(message) = channel.recv().await? {
+                    if let dap::Message::Request(req) = message
+                        && matches!(req.command, RequestCommand::Disconnect(_))
+                    {
+                        anyhow::bail!("got a second `disconnect`");
+                    }
+                }
+            }
+            Ending::ExitUnanswered(exit) => {
+                end_debuggee(&mut channel, &mut seq).await?;
+                next_disconnect(&mut channel).await?;
+                let _ = exit.send(ExitStatus::default());
+            }
+        }
+        Ok(channel)
+    }
+
+    fn response(seq: &mut Seq, request_seq: Seq, body: ResponseBody) -> dap::Response {
+        let response = dap::Response {
+            seq: *seq,
+            request_seq,
+            success: true,
+            message: None,
+            body,
+        };
+        *seq = seq.next();
+        response
+    }
+
+    async fn send_event(
+        channel: &mut DuplexChannel,
+        seq: &mut Seq,
+        event: EventKind,
+    ) -> anyhow::Result<()> {
+        channel.send(dap::Event { seq: *seq, event }.into()).await?;
+        *seq = seq.next();
+        Ok(())
+    }
+
+    /// Send `exited`, then `terminated`, as lldb-dap does when the debuggee ends.
+    async fn end_debuggee(channel: &mut DuplexChannel, seq: &mut Seq) -> anyhow::Result<()> {
+        let exited = EventKind::Exited(ExitedEventBody::default());
+        send_event(channel, seq, exited).await?;
+        send_event(channel, seq, EventKind::Terminated(None)).await
+    }
+
+    async fn next_disconnect(channel: &mut DuplexChannel) -> anyhow::Result<Seq> {
+        match channel.recv().await? {
+            Some(dap::Message::Request(req))
+                if matches!(req.command, RequestCommand::Disconnect(_)) =>
+            {
+                Ok(req.seq)
+            }
+            other => anyhow::bail!("expected `disconnect`, got {other:?}"),
+        }
+    }
+
+    /// Run a session against `adapter` through a proxy, as `dapper proxy`
+    /// does, so the proxy's tracker follows the session's `disconnect`.
+    /// Returns the proxy's control-plane client and the running session.
+    fn spawn_proxied_session(
+        adapter: DuplexChannel,
+        adapter_exit: Option<oneshot::Receiver<ExitStatus>>,
+    ) -> (ProxyClient, JoinHandle<anyhow::Result<()>>) {
+        let backend = Backend {
+            duplex: adapter,
+            handle: None,
+            process_id: None,
+            exit_status: None,
+        };
+        let session_id = SessionId::from("test-session");
+        let proxy = ProxyServer::new(backend, DapperConfig::default(), None, session_id, None);
+        let control_plane = proxy.create_client(ClientId::new("control-plane"));
+        let session_disconnect = control_plane.debug_session_tracker().session_disconnect();
+        let (proxy_side, session_side) = DuplexChannel::in_memory(64 * 1024);
+        tokio::spawn(proxy.run(proxy_side));
+
+        let mut session = SessionInitializer::new(launch_config(vec![], false), session_disconnect);
+        if let Some(adapter_exit) = adapter_exit {
+            session = session.with_adapter_exit(adapter_exit);
+        }
+        (control_plane, tokio::spawn(session.run(session_side)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ending_session_reads_until_after_the_disconnect_answer() {
+        let (adapter, proxy_backend) = DuplexChannel::in_memory(64 * 1024);
+        let adapter = tokio::spawn(mock_adapter_ending_its_debuggee(
+            adapter,
+            Ending::AnswerThenSendMore,
+        ));
+        let start = tokio::time::Instant::now();
+        let (_control_plane, session) = spawn_proxied_session(proxy_backend, None);
+
+        session
+            .await
+            .expect("session panicked")
+            .expect("the session should end once the adapter answers its `disconnect`");
+        adapter
+            .await
+            .expect("adapter panicked")
+            .expect("what the adapter sends after its answer should still be read");
+        assert!(
+            start.elapsed() < DEFAULT_SESSION_END_TIMEOUT,
+            "the proxy tracks the session's own `disconnect`, so its answer ends the wait"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ending_session_waits_for_a_clients_disconnect_instead_of_sending_one() {
+        let (adapter, proxy_backend) = DuplexChannel::in_memory(64 * 1024);
+        let (handshake_done, handshake) = oneshot::channel();
+        let adapter = tokio::spawn(mock_adapter_ending_its_debuggee(
+            adapter,
+            Ending::OnAClientsDisconnect(handshake_done),
+        ));
+        let (control_plane, session) = spawn_proxied_session(proxy_backend, None);
+
+        handshake.await.expect("the handshake should finish");
+        let disconnect = dap::Request::new(RequestCommand::Disconnect(None));
+        let ListenerPayload { seq, mut messages } = control_plane
+            .send_message(disconnect.into())
+            .await
+            .expect("the client's `disconnect` should reach the proxy");
+        crate::client::helpers::wait_for_response(seq, &mut messages)
+            .await
+            .expect("the client should get the adapter's answer");
+
+        session
+            .await
+            .expect("session panicked")
+            .expect("the session should end once the client's `disconnect` is answered");
+        adapter
+            .await
+            .expect("adapter panicked")
+            .expect("the session should not send a `disconnect` of its own");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ending_session_stops_when_the_adapter_exits() {
+        let (adapter, proxy_backend) = DuplexChannel::in_memory(64 * 1024);
+        let (exit_status, adapter_exit) = oneshot::channel();
+        let adapter = tokio::spawn(mock_adapter_ending_its_debuggee(
+            adapter,
+            Ending::ExitUnanswered(exit_status),
+        ));
+        let start = tokio::time::Instant::now();
+        let (_control_plane, session) = spawn_proxied_session(proxy_backend, Some(adapter_exit));
+
+        session
+            .await
+            .expect("session panicked")
+            .expect("the session should end once the adapter exits");
+        adapter
+            .await
+            .expect("adapter panicked")
+            .expect("the session should send `disconnect`");
+        assert!(
+            start.elapsed() < DEFAULT_SESSION_END_TIMEOUT,
+            "an adapter that exited should not be waited on until the timeout"
         );
     }
 
@@ -2348,7 +2733,8 @@ mod tests {
             },
             Arc::clone(&captured),
         ));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2375,7 +2761,8 @@ mod tests {
             },
             Arc::clone(&captured),
         ));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2403,7 +2790,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle =
             tokio::spawn(mock_backend_with_caps(server, caps, Arc::clone(&captured)));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2433,7 +2821,8 @@ mod tests {
             late_filters,
             Arc::clone(&captured),
         ));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2470,7 +2859,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle =
             tokio::spawn(mock_backend_with_caps(server, caps, Arc::clone(&captured)));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.abort();
@@ -2526,7 +2916,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle =
             tokio::spawn(mock_backend_with_caps(server, caps, Arc::clone(&captured)));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2571,7 +2962,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle =
             tokio::spawn(mock_backend_with_caps(server, caps, Arc::clone(&captured)));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2607,7 +2999,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle =
             tokio::spawn(mock_backend_with_caps(server, caps, Arc::clone(&captured)));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2740,7 +3133,8 @@ mod tests {
         let backend_handle = tokio::spawn(mock_backend_rejecting_set_exception_breakpoints(
             server, caps,
         ));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2877,7 +3271,8 @@ mod tests {
             caps,
             Arc::clone(&recorded),
         ));
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(2));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(2));
         let result = initializer.run(client).await;
 
         backend_handle.await.expect("backend panicked").unwrap();
@@ -2967,7 +3362,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend(server));
 
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(1));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(1));
         let result = initializer.run(client).await;
 
         let backend_result = backend_handle.await.expect("backend task panicked");
@@ -3074,7 +3470,8 @@ mod tests {
         let (server, client) = DuplexChannel::in_memory(1024);
         let backend_handle = tokio::spawn(mock_backend_no_config_done(server, caps));
 
-        let initializer = SessionInitializer::new(config).with_timeout(Duration::from_secs(1));
+        let initializer = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(1));
         let result = initializer.run(client).await;
 
         let backend_result = backend_handle.await.expect("backend task panicked");
@@ -3114,7 +3511,7 @@ mod tests {
     /// `request_seq`, is a failure, and arrives without hanging.
     async fn decline_reverse_request_response(request: serde_json::Value) -> dap::Response {
         let config = launch_config(vec![], false);
-        let mut initializer = SessionInitializer::new(config);
+        let mut initializer = SessionInitializer::new(config, untracked_disconnect());
         let (mut server, mut client) = DuplexChannel::in_memory(1024);
 
         let req: dap::Request =
@@ -3289,8 +3686,8 @@ mod tests {
     #[tokio::test]
     async fn test_start_debugging_spawns_child_and_acks() {
         let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
-        let mut initializer =
-            SessionInitializer::new(child_spawn_config()).with_child_spawn_tx(spawn_tx);
+        let mut initializer = SessionInitializer::new(child_spawn_config(), untracked_disconnect())
+            .with_child_spawn_tx(spawn_tx);
         let (mut server, mut client) = DuplexChannel::in_memory(1024);
 
         // Fake supervisor: assert the resolved child config, then confirm spawn.
@@ -3326,8 +3723,8 @@ mod tests {
     #[tokio::test]
     async fn test_start_debugging_spawn_failure_fails_closed() {
         let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
-        let mut initializer =
-            SessionInitializer::new(child_spawn_config()).with_child_spawn_tx(spawn_tx);
+        let mut initializer = SessionInitializer::new(child_spawn_config(), untracked_disconnect())
+            .with_child_spawn_tx(spawn_tx);
         let (mut server, mut client) = DuplexChannel::in_memory(1024);
 
         let supervisor = tokio::spawn(async move {
@@ -3354,8 +3751,8 @@ mod tests {
     #[tokio::test]
     async fn test_start_debugging_resolver_error_fails_closed_without_spawning() {
         let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
-        let mut initializer =
-            SessionInitializer::new(child_spawn_config()).with_child_spawn_tx(spawn_tx);
+        let mut initializer = SessionInitializer::new(child_spawn_config(), untracked_disconnect())
+            .with_child_spawn_tx(spawn_tx);
         let (mut server, mut client) = DuplexChannel::in_memory(1024);
 
         // request kind "launch" doesn't match the rule (which requires "attach").
@@ -3387,7 +3784,8 @@ mod tests {
         )
         .unwrap();
         let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
-        let mut initializer = SessionInitializer::new(config).with_child_spawn_tx(spawn_tx);
+        let mut initializer =
+            SessionInitializer::new(config, untracked_disconnect()).with_child_spawn_tx(spawn_tx);
         let (mut server, mut client) = DuplexChannel::in_memory(1024);
 
         server
@@ -3408,7 +3806,7 @@ mod tests {
     async fn test_start_debugging_without_supervisor_channel_fails_closed() {
         // autoSpawn is on but no spawn channel was installed (a wiring error):
         // fail closed rather than panic, drop, or hang.
-        let mut initializer = SessionInitializer::new(child_spawn_config());
+        let mut initializer = SessionInitializer::new(child_spawn_config(), untracked_disconnect());
         let (mut server, mut client) = DuplexChannel::in_memory(1024);
 
         server
@@ -3434,7 +3832,8 @@ mod tests {
         // each case below exercises its specific config gate, not the
         // missing-channel gate (covered separately at the end).
         fn with_channel(config: DebugSessionConfig) -> SessionInitializer {
-            SessionInitializer::new(config).with_child_spawn_tx(mpsc::channel(1).0)
+            SessionInitializer::new(config, untracked_disconnect())
+                .with_child_spawn_tx(mpsc::channel(1).0)
         }
 
         // debugpy-style config: autoSpawn + a tcp connect-back rule (a literal
@@ -3511,7 +3910,8 @@ mod tests {
         // `setup_child_supervisor` returned None because `current_exe()` failed)
         // -> not advertised, even though the config/profile gates would pass.
         assert!(
-            !SessionInitializer::new(child_spawn_config()).supports_start_debugging(),
+            !SessionInitializer::new(child_spawn_config(), untracked_disconnect())
+                .supports_start_debugging(),
             "valid config without a supervisor channel must not advertise"
         );
     }

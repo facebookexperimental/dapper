@@ -3,8 +3,8 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! End-to-end coverage for what a headless proxy reports about the debug
-//! adapter process it spawns, using `fake_dap_adapter` as the adapter.
+//! End-to-end coverage for how a headless proxy handles the debug adapter
+//! process it spawns, using `fake_dap_adapter` as the adapter.
 
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use anyhow::Context;
 use dapper_e2e_support::ProgressEvent;
 use dapper_e2e_support::generate_test_scope_id;
 use dapper_e2e_support::parse_progress_event;
+use dapper_e2e_support::run_debug_command;
 use dapper_e2e_support::spawn_proxy_from_config;
 use dapper_session::config::DebugRequest;
 use dapper_session::config::DebugSessionConfig;
@@ -130,5 +131,53 @@ async fn headless_session_reports_an_adapter_that_exits_during_the_handshake() -
     );
     assert_eq!((*exit_code, *signal), (Some(3), None), "got {events:?}");
     assert_eq!(status.code(), Some(1), "a failed handshake should exit 1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disconnect_gets_the_response_the_adapter_sends_after_terminated() -> anyhow::Result<()> {
+    let scope_id = generate_test_scope_id("headless-disconnect-response");
+    let config = headless_config(SpawnConfig::Stdio(StdioSpawnConfig {
+        cmd: adapter_path()?,
+        args: vec![
+            "--disconnect-response-delay-ms".to_owned(),
+            "500".to_owned(),
+        ],
+        new_session: true,
+    }))?;
+    let (mut proxy, _config_file, _adapter_log) =
+        spawn_proxy_from_config(&config, &scope_id).await?;
+    let events = events_until_ready(&mut proxy).await?;
+    let control_port = events
+        .iter()
+        .find_map(|event| match event {
+            ProgressEvent::DapperReady { control_port, .. } => Some(control_port.get()),
+            _ => None,
+        })
+        .with_context(|| format!("DAPPER_READY should precede SESSION_READY, got {events:?}"))?;
+
+    let disconnect = run_debug_command(
+        Some(scope_id),
+        &[
+            "--control-port",
+            &control_port.to_string(),
+            "dap",
+            "disconnect",
+        ],
+    )
+    .await?;
+
+    assert!(
+        disconnect.success,
+        "the disconnect should get the response the adapter sends after `terminated`, stderr: {}",
+        disconnect.stderr
+    );
+    let status = tokio::time::timeout(EVENTS_TIMEOUT, proxy.wait())
+        .await
+        .context("the proxy should exit once the adapter has")??;
+    assert!(
+        status.success(),
+        "the proxy should exit cleanly, got {status:?}"
+    );
     Ok(())
 }

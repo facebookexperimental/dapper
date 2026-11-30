@@ -331,8 +331,9 @@ impl Proxy {
             // Spawn SessionInitializer with the client side of the channel
             let own_session_id = session_id.clone();
             let reported_token = override_token.clone();
+            let session_disconnect = control_client.debug_session_tracker().session_disconnect();
             let handle = tokio::spawn(async move {
-                let mut initializer = SessionInitializer::new(session_config)
+                let mut initializer = SessionInitializer::new(session_config, session_disconnect)
                     .with_event_writer(event_writer)
                     .with_policy(own_session_id, policy);
                 if let Some(token) = reported_token {

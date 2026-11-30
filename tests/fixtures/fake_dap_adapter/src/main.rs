@@ -48,6 +48,10 @@ struct Args {
     /// and the response this many milliseconds later, as the last message.
     #[arg(long)]
     disconnect_response_delay_ms: Option<u64>,
+    /// Answer `evaluate` with a result this many bytes long, e.g. one too
+    /// large for the proxy to read.
+    #[arg(long)]
+    evaluate_result_bytes: Option<usize>,
 }
 
 static SEQ: AtomicI64 = AtomicI64::new(1);
@@ -194,6 +198,9 @@ async fn main() -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
+    let evaluate_body = args
+        .evaluate_result_bytes
+        .map(|bytes| json!({ "result": "x".repeat(bytes), "variablesReference": 0 }));
 
     while let Some(message) = read_message(&mut reader).await? {
         // A `response` here is the ack to our reverse request, not a new
@@ -272,6 +279,9 @@ async fn main() -> Result<()> {
                     "totalFrames": 1,
                 });
                 send_response(&mut stdout, request_seq, "stackTrace", Some(body)).await?;
+            }
+            "evaluate" if evaluate_body.is_some() => {
+                send_response(&mut stdout, request_seq, "evaluate", evaluate_body.clone()).await?;
             }
             // This guarded arm must precede the catch-all step arm below;
             // Rust evaluates match arms top-to-bottom, so the guard relies on

@@ -1,3 +1,6 @@
+[patch.crates-io]
+rustls-native-certs = { git = "https://github.com/rustls/rustls-native-certs", rev = "9734b4cc0bfa88224e0fc49867abafa1c56fa28d" }
+
 [workspace]
 members = [
   "dapper_access",

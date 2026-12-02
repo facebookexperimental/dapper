@@ -561,6 +561,8 @@ async fn recv_owned(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::Once;
     use std::time::Duration;
 
     use dapper_dap_protocol::capabilities::Capabilities;
@@ -1304,21 +1306,13 @@ mod tests {
         );
     }
 
-    /// Collects each event's rendered fields for assertion.
-    #[derive(Clone, Default)]
-    struct CapturedEvents(Arc<Mutex<Vec<String>>>);
-
-    impl CapturedEvents {
-        fn contains(&self, needles: &[&str]) -> bool {
-            self.0
-                .lock()
-                .expect("capture mutex is never poisoned in tests")
-                .iter()
-                .any(|event| needles.iter().all(|needle| event.contains(needle)))
-        }
+    thread_local! {
+        static CAPTURED_EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     }
 
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedEvents {
+    struct ThreadCaptureLayer;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ThreadCaptureLayer {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
@@ -1336,23 +1330,47 @@ mod tests {
                 }
             }
 
-            let mut rendered = String::new();
-            event.record(&mut Visitor(&mut rendered));
-            self.0
-                .lock()
-                .expect("capture mutex is never poisoned in tests")
-                .push(rendered);
+            CAPTURED_EVENTS.with_borrow_mut(|captured| {
+                if let Some(captured) = captured {
+                    let mut rendered = String::new();
+                    event.record(&mut Visitor(&mut rendered));
+                    captured.push(rendered);
+                }
+            });
         }
     }
 
-    // `set_default` is thread-local, and the proxy's tasks must share the thread.
+    // A global subscriber, not `set_default`: with a single scoped subscriber,
+    // tracing caches a callsite's interest from whichever thread reaches it
+    // first, so a parallel test hitting the same `warn!` can silence it here.
+    fn start_capturing_events() {
+        static GLOBAL_SUBSCRIBER: Once = Once::new();
+        GLOBAL_SUBSCRIBER.call_once(|| {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(ThreadCaptureLayer),
+            )
+            .expect("no other test in this crate sets a global subscriber");
+            // A callsite another thread registers while the default is being
+            // installed caches `never`, which would hide its events from the capture.
+            tracing::callsite::rebuild_interest_cache();
+        });
+        CAPTURED_EVENTS.set(Some(Vec::new()));
+    }
+
+    fn captured_events_contain(needles: &[&str]) -> bool {
+        CAPTURED_EVENTS.with_borrow(|captured| {
+            captured
+                .iter()
+                .flatten()
+                .any(|event| needles.iter().all(|needle| event.contains(needle)))
+        })
+    }
+
+    // Events are captured per thread, so the proxy's spawned tasks must run on this one.
     #[tokio::test(flavor = "current_thread")]
     async fn a_dropped_message_is_logged_with_its_length_and_kind() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let captured = CapturedEvents::default();
-        let _guard =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+        start_capturing_events();
         let mut tp = TestProxy::new();
         tp.main_client
             .send(make_evaluate_request(10).into())
@@ -1366,7 +1384,7 @@ mod tests {
             .unwrap();
         tp.main_client.recv().await.unwrap().unwrap();
 
-        assert!(captured.contains(&[
+        assert!(captured_events_contain(&[
             "dapper_event=dap_message_dropped",
             "kind=`evaluate` response",
             "length=",

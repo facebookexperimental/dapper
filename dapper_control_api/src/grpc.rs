@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use anyhow::Context;
 use dapper_access::NotPermitted;
@@ -62,6 +63,7 @@ use dapper_session::SessionStore;
 use dapper_tracing::events::TelemetryEvent;
 use strum::EnumString;
 use strum::IntoStaticStr;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
@@ -84,6 +86,18 @@ use crate::protocol::DapperControlPlane;
 pub struct ControlPlaneServer {
     pub handle: JoinHandle<anyhow::Result<()>>,
     pub port: Port,
+    shutdown_signal: oneshot::Sender<()>,
+}
+
+impl ControlPlaneServer {
+    /// Stops accepting connections and waits up to `timeout` for the open ones
+    /// to close, which lets calls in flight deliver their replies.
+    pub async fn shutdown(self, timeout: Duration) {
+        let _ = self.shutdown_signal.send(());
+        if tokio::time::timeout(timeout, self.handle).await.is_err() {
+            tracing::warn!("Control plane connections still open after {timeout:?}");
+        }
+    }
 }
 
 /// What callers of a control plane may do: its policy, and the token that
@@ -125,11 +139,17 @@ where
 
     let handler = DapperControlPlaneHandler::new(control_plane, access.into());
 
+    let (shutdown_signal, shutdown_requested) = oneshot::channel();
     let handle = tokio::spawn(async move {
         let incoming = TcpListenerStream::new(listener);
         Server::builder()
             .add_service(DapperControlPlaneServer::new(handler))
-            .serve_with_incoming(incoming)
+            .serve_with_incoming_shutdown(incoming, async {
+                // A dropped `ControlPlaneServer` keeps serving; only `shutdown` stops it.
+                if shutdown_requested.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })
             .await?;
 
         Ok(())
@@ -138,6 +158,7 @@ where
     Ok(ControlPlaneServer {
         handle,
         port: actual_port,
+        shutdown_signal,
     })
 }
 
@@ -1174,6 +1195,7 @@ mod tests {
     use dapper_dap_protocol::responses::ThreadsResponseBody;
     use dapper_session::SessionInfo;
     use enumset::EnumSet;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::test_log::logged_by;
@@ -1209,13 +1231,30 @@ mod tests {
         breakpoint_specs: Arc<Mutex<Vec<SourceBreakpoint>>>,
         /// The `Expansion` each threads/stack_trace/scopes call received.
         expansions: Arc<Mutex<Vec<Expansion>>>,
+        stop_gate: Option<StopGate>,
     }
+
+    /// Holds a `stop` call open: it signals `entered`, then waits for `release`.
+    #[derive(Clone, Default)]
+    struct StopGate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
     impl TestServer {
         fn new(stop_was_called: Arc<AtomicBool>) -> Self {
             TestServer {
                 stop_was_called,
                 breakpoint_specs: Arc::new(Mutex::new(Vec::new())),
                 expansions: Arc::new(Mutex::new(Vec::new())),
+                stop_gate: None,
+            }
+        }
+
+        fn with_stop_gate(self, stop_gate: StopGate) -> Self {
+            TestServer {
+                stop_gate: Some(stop_gate),
+                ..self
             }
         }
 
@@ -1247,6 +1286,10 @@ mod tests {
 
         async fn stop(&self) -> anyhow::Result<()> {
             self.stop_was_called.store(true, Ordering::Relaxed);
+            if let Some(gate) = &self.stop_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             Ok(())
         }
 
@@ -1609,6 +1652,47 @@ mod tests {
         let recorded = round_trip_breakpoint_specs(std::slice::from_ref(&expected)).await?;
         assert_eq!(recorded, vec![expected]);
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_delivers_a_reply_still_in_flight() -> anyhow::Result<()> {
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let gate = StopGate::default();
+        let server = TestServer::new(Arc::new(AtomicBool::new(false))).with_stop_gate(gate.clone());
+        let control_plane_server =
+            server_runtime.block_on(serve(None, server, Policy::UNRESTRICTED))?;
+        let port = control_plane_server.port;
+        let stop_call = client_runtime
+            .spawn(async move { DapperControlPlaneClient::for_port(port).stop().await });
+
+        server_runtime.block_on(gate.entered.notified());
+        gate.release.notify_one();
+        server_runtime.block_on(control_plane_server.shutdown(Duration::from_secs(30)));
+        // Ends the connection tasks the way process exit does; without it the
+        // reply arrives even when `shutdown` returns early.
+        drop(server_runtime);
+
+        client_runtime
+            .block_on(stop_call)?
+            .context("the stop call should get its reply before the server goes away")
+    }
+
+    #[tokio::test]
+    async fn a_dropped_control_plane_server_keeps_serving() -> anyhow::Result<()> {
+        let server = TestServer::new(Arc::new(AtomicBool::new(false)));
+        let port = serve(None, server, Policy::UNRESTRICTED).await?.port;
+        // Lets the server observe the drop before the call.
+        tokio::task::yield_now().await;
+
+        DapperControlPlaneClient::for_port(port)
+            .stop()
+            .await
+            .context("a dropped `ControlPlaneServer` should keep serving")
     }
 
     #[tokio::test]

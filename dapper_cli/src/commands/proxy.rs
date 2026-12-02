@@ -379,10 +379,10 @@ impl Proxy {
         })
         .await;
 
-        let control_plane_task = match control_plane_result {
+        let control_plane_server = match control_plane_result {
             Ok(server) => {
                 tracing::info!("Control plane started on port: {}", server.port);
-                Some(server.handle)
+                Some(server)
             }
             Err(e) => {
                 tracing::warn!(
@@ -461,9 +461,10 @@ impl Proxy {
             teardown().await;
         }
 
-        // Cancel control plane when proxy completes
-        if let Some(task) = control_plane_task {
-            task.abort();
+        // Wait for open calls: the process exits next, and an unwritten `stop`
+        // reply reaches its caller as a broken pipe.
+        if let Some(server) = control_plane_server {
+            server.shutdown(Duration::from_secs(1)).await;
         }
 
         // Clean up session file if it was created

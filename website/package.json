@@ -31,7 +31,6 @@
     "typescript": "^5.8.2"
   },
   "resolutions": {
-    "baseline-browser-mapping": "2.11.26",
     "brace-expansion": "1.1.21",
     "colord": "2.10.0",
     "fast-uri": "3.1.8",

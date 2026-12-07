@@ -24,7 +24,7 @@ jobs:
 
     env:
       working-directory: website
-      node-version: 20
+      node-version: 24
 
     steps:
       - name: Checkout code

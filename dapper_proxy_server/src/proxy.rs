@@ -187,7 +187,8 @@ impl ProxyServer {
 
         let session_stamp = config.protocol.stamp_session_id.then(|| session_id.clone());
         let debug_session_tracker = DebugSessionTracker::new(session_id, config.clone(), sessions)
-            .with_parent_session_id(parent_session_id);
+            .with_parent_session_id(parent_session_id)
+            .with_adapter(backend.adapter().map(str::to_owned));
 
         Self {
             backend,
@@ -652,6 +653,7 @@ mod tests {
             handle: None,
             process_id: None,
             exit_status: None,
+            adapter: None,
         };
         let config = DapperConfig::default();
         let sessions = dapper_session::SessionStore::at(

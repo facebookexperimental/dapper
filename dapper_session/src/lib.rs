@@ -218,6 +218,16 @@ impl SessionInfo {
         self
     }
 
+    /// Name the debugger after the adapter the proxy spawned (`lldb-dap`) when
+    /// the request's arguments carry no `type`, as fdb's LLDB launches do. A
+    /// `type` always wins.
+    pub fn with_adapter_fallback(mut self, adapter: Option<&str>) -> Self {
+        if self.session_type.is_none() {
+            self.session_type = adapter.map(str::to_owned);
+        }
+        self
+    }
+
     fn is_process_alive(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -601,6 +611,41 @@ mod tests {
             Some(serde_json::json!({"type": "hhvm"})),
         );
         assert_eq!(session_info.session_type.as_deref(), Some("hhvm"));
+    }
+
+    #[test]
+    fn the_adapter_names_the_debugger_only_when_the_request_has_no_type() {
+        let generate = |args: serde_json::Value| {
+            SessionInfo::generate(
+                "test-session-id".into(),
+                Port::try_new(12345),
+                None,
+                Some(RequestType::Launch),
+                Some(args),
+            )
+        };
+
+        let untyped = generate(serde_json::json!({"program": "/tmp/app"}))
+            .with_adapter_fallback(Some("lldb-dap"));
+        assert_eq!(
+            untyped.session_type.as_deref(),
+            Some("lldb-dap"),
+            "a request without `type` takes the adapter's name"
+        );
+
+        let typed =
+            generate(serde_json::json!({"type": "hhvm"})).with_adapter_fallback(Some("lldb-dap"));
+        assert_eq!(
+            typed.session_type.as_deref(),
+            Some("hhvm"),
+            "the request's `type` wins over the adapter's name"
+        );
+
+        let unknown = generate(serde_json::json!({})).with_adapter_fallback(None);
+        assert_eq!(
+            unknown.session_type, None,
+            "no type and no spawned adapter leaves the debugger unnamed"
+        );
     }
 
     #[test]

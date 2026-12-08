@@ -74,6 +74,7 @@ impl DebugSessionTrackerInner {
         &mut self,
         session_id: &SessionId,
         parent_session_id: Option<&SessionId>,
+        adapter: Option<&str>,
     ) -> Option<SessionInfo> {
         if self.session_file_written {
             return None;
@@ -90,7 +91,8 @@ impl DebugSessionTrackerInner {
                     self.request_type,
                     Some(args.clone()),
                 )
-                .with_parent_session_id(parent_session_id.cloned()),
+                .with_parent_session_id(parent_session_id.cloned())
+                .with_adapter_fallback(adapter),
             );
         }
 

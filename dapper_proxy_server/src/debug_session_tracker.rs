@@ -60,6 +60,10 @@ pub struct DebugSessionTracker {
     /// via a `startDebugging` reverse request. Immutable after construction;
     /// stamped into the written `SessionInfo`. `None` for root sessions.
     parent_session_id: Option<SessionId>,
+    /// The file name of the debug adapter the proxy spawned, naming the
+    /// debugger when the launch/attach request has no `type`. Immutable after
+    /// construction; `None` when the proxy connected to a running adapter.
+    adapter: Option<String>,
     /// Configuration — immutable after construction, readable without locking.
     config: DapperConfig,
     /// Where session files are written and other sessions are discovered.
@@ -99,6 +103,7 @@ impl DebugSessionTracker {
         Self {
             session_id,
             parent_session_id: None,
+            adapter: None,
             config,
             sessions,
             inner,
@@ -117,6 +122,13 @@ impl DebugSessionTracker {
     /// it. `None` for root sessions.
     pub(crate) fn with_parent_session_id(mut self, parent_session_id: Option<SessionId>) -> Self {
         self.parent_session_id = parent_session_id;
+        self
+    }
+
+    /// Set the spawned debug adapter's file name. Must be set before any
+    /// client is created so all tracker clones observe it.
+    pub(crate) fn with_adapter(mut self, adapter: Option<String>) -> Self {
+        self.adapter = adapter;
         self
     }
 
@@ -284,7 +296,11 @@ impl DebugSessionTracker {
         let to_save = self.with_inner(|inner| {
             inner.control_plane_port = control_plane_port;
             inner.scope_id = scope_id;
-            inner.try_finalize_session(&self.session_id, self.parent_session_id.as_ref())
+            inner.try_finalize_session(
+                &self.session_id,
+                self.parent_session_id.as_ref(),
+                self.adapter.as_deref(),
+            )
         });
         self.save_session_file(to_save);
     }
@@ -388,7 +404,11 @@ impl DebugSessionTracker {
                 request_type
             );
 
-            inner.try_finalize_session(session_id, self.parent_session_id.as_ref())
+            inner.try_finalize_session(
+                session_id,
+                self.parent_session_id.as_ref(),
+                self.adapter.as_deref(),
+            )
         });
         self.save_session_file(to_save);
     }
@@ -2088,10 +2108,24 @@ mod tests {
 
         // Root proxy: no parent id is recorded.
         let root = test_tracker_with_id(format!("root-{unique}").into());
+        let root_info = finalize(&root);
         assert_eq!(
-            finalize(&root).parent_session_id,
-            None,
+            root_info.parent_session_id, None,
             "root tracker must leave parent_session_id unset"
+        );
+
+        // A launch without `type` (fdb's LLDB launches) is named after the
+        // adapter the proxy spawned.
+        let spawned = test_tracker_with_id(format!("spawned-{unique}").into())
+            .with_adapter(Some("lldb-dap".to_owned()));
+        assert_eq!(
+            finalize(&spawned).session_type.as_deref(),
+            Some("lldb-dap"),
+            "an untyped launch must take the spawned adapter's name as its debugger"
+        );
+        assert_eq!(
+            root_info.session_type, None,
+            "with no type and no spawned adapter the debugger stays unnamed"
         );
     }
 }

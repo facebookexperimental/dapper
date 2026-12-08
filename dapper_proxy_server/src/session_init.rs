@@ -2556,6 +2556,7 @@ mod tests {
             handle: None,
             process_id: None,
             exit_status: None,
+            adapter: None,
         };
         let session_id = SessionId::from("test-session");
         let proxy = ProxyServer::new(backend, DapperConfig::default(), None, session_id, None);

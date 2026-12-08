@@ -22,9 +22,16 @@ pub struct Backend {
     pub(crate) handle: Option<JoinHandle<()>>,
     pub(crate) process_id: Option<u32>,
     pub(crate) exit_status: Option<oneshot::Receiver<ExitStatus>>,
+    pub(crate) adapter: Option<String>,
 }
 
 impl Backend {
+    /// The file name of the debug adapter this backend spawned (`lldb-dap`);
+    /// `None` when it connected to an adapter that was already running.
+    pub fn adapter(&self) -> Option<&str> {
+        self.adapter.as_deref()
+    }
+
     /// The pid of the debug adapter process this backend spawned; `None` when
     /// it connected to an adapter that was already running.
     pub fn process_id(&self) -> Option<u32> {
@@ -49,6 +56,7 @@ impl Backend {
             handle: None,
             process_id: None,
             exit_status: None,
+            adapter: None,
         })
     }
 
@@ -64,6 +72,7 @@ impl Backend {
             handle: None,
             process_id: None,
             exit_status: None,
+            adapter: None,
         })
     }
 
@@ -127,6 +136,9 @@ impl Backend {
             handle: Some(handle),
             process_id,
             exit_status: Some(exit_status_rx),
+            adapter: Path::new(program)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
         })
     }
 }
@@ -231,6 +243,21 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn from_process_names_the_adapter_by_its_file_name() {
+        let backend =
+            Backend::from_process("/bin/sh", &["-c".to_owned(), "exit 0".to_owned()], false)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            backend.adapter(),
+            Some("sh"),
+            "the adapter is named by its file name, not its full path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn from_process_reports_how_the_adapter_exited() {
         let mut backend =
             Backend::from_process("sh", &["-c".to_owned(), "exit 3".to_owned()], false)
@@ -254,5 +281,10 @@ mod tests {
 
         assert_eq!(backend.process_id(), None);
         assert!(backend.take_exit_status().is_none());
+        assert_eq!(
+            backend.adapter(),
+            None,
+            "a running adapter reached over TCP has no command to name it by"
+        );
     }
 }

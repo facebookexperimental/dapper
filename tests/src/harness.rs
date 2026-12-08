@@ -52,6 +52,14 @@ pub enum RealAdapterProfile {
     Lldb,
 }
 
+/// The executable that runs Dapper's CLI: Dapper's own, or a host that embeds
+/// Dapper behind one of its subcommands.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DapperExecutable {
+    Standalone(String),
+    Embedded { host: String, subcommand: String },
+}
+
 impl AdapterLog {
     pub fn new() -> Result<Self> {
         let file = NamedTempFile::new().context("Failed to create adapter log file")?;
@@ -109,39 +117,36 @@ pub struct DebugCliOutput {
 
 impl DapClient {
     pub fn new(scope_id: Option<ScopeId>) -> Result<Self> {
-        let dapper_path = dapper_executable()?;
-        Self::new_with_binary(&dapper_path, None, scope_id)
+        Self::new_with_binary(&dapper_executable()?, None, scope_id)
     }
 
     pub fn new_with_adapter_args(scope_id: Option<ScopeId>, adapter_args: &[&str]) -> Result<Self> {
-        let dapper_path = dapper_executable()?;
-        Self::new_with_binary_and_adapter_args(&dapper_path, None, scope_id, adapter_args)
+        Self::new_with_binary_and_adapter_args(&dapper_executable()?, None, scope_id, adapter_args)
     }
 
     pub fn new_with_control_plane_port(
         control_port: Option<u16>,
         scope_id: Option<ScopeId>,
     ) -> Result<Self> {
-        let dapper_path = dapper_executable()?;
-        Self::new_with_binary(&dapper_path, control_port, scope_id)
+        Self::new_with_binary(&dapper_executable()?, control_port, scope_id)
     }
 
     pub fn new_with_binary(
-        dapper_path: &str,
+        dapper: &DapperExecutable,
         control_port: Option<u16>,
         scope_id: Option<ScopeId>,
     ) -> Result<Self> {
-        Self::new_with_binary_and_adapter_args(dapper_path, control_port, scope_id, &[])
+        Self::new_with_binary_and_adapter_args(dapper, control_port, scope_id, &[])
     }
 
     pub fn new_with_binary_and_adapter_args(
-        dapper_path: &str,
+        dapper: &DapperExecutable,
         control_port: Option<u16>,
         scope_id: Option<ScopeId>,
         adapter_args: &[&str],
     ) -> Result<Self> {
         Self::spawn(proxy_process_command(
-            dapper_path,
+            dapper,
             control_port,
             scope_id,
             &[],
@@ -152,9 +157,8 @@ impl DapClient {
     /// Starts the proxy with `proxy_args`, such as `--allow minimal`, before
     /// its backend.
     pub fn new_with_proxy_args(scope_id: Option<ScopeId>, proxy_args: &[&str]) -> Result<Self> {
-        let dapper_path = dapper_executable()?;
         Self::spawn(proxy_process_command(
-            &dapper_path,
+            &dapper_executable()?,
             None,
             scope_id,
             proxy_args,
@@ -165,8 +169,7 @@ impl DapClient {
     /// Starts the proxy with `DAPPER_CONFIG_DIR` pointing at `config_dir`, so
     /// its `config.toml` replaces the defaults.
     pub fn new_with_config_dir(scope_id: Option<ScopeId>, config_dir: &Path) -> Result<Self> {
-        let dapper_path = dapper_executable()?;
-        let mut command = proxy_process_command(&dapper_path, None, scope_id, &[], &[])?;
+        let mut command = proxy_process_command(&dapper_executable()?, None, scope_id, &[], &[])?;
         command.env("DAPPER_CONFIG_DIR", config_dir);
         Self::spawn(command)
     }
@@ -175,9 +178,7 @@ impl DapClient {
         config_path: impl AsRef<Path>,
         scope_id: Option<ScopeId>,
     ) -> Result<Self> {
-        let dapper_path = dapper_executable()?;
-
-        let mut command = dapper_command(&dapper_path, "proxy");
+        let mut command = dapper_command(&dapper_executable()?, "proxy");
         if let Some(scope) = scope_id {
             command.arg("--scope-id").arg(scope.as_str());
         }
@@ -369,7 +370,7 @@ fn receive_error(error: RecvTimeoutError, timeout: Duration, awaited: &str) -> a
 
 /// The `dapper proxy process` command that fronts the injected adapter.
 fn proxy_process_command(
-    dapper_path: &str,
+    dapper: &DapperExecutable,
     control_port: Option<u16>,
     scope_id: Option<ScopeId>,
     proxy_args: &[&str],
@@ -377,7 +378,7 @@ fn proxy_process_command(
 ) -> Result<Command> {
     let adapter = adapter_command()?;
 
-    let mut command = dapper_command(dapper_path, "proxy");
+    let mut command = dapper_command(dapper, "proxy");
     if let Some(port) = control_port {
         command.arg("--control-port").arg(port.to_string());
     }
@@ -424,9 +425,16 @@ pub fn real_adapter_profile() -> Result<RealAdapterProfile> {
 }
 
 /// Creates a Dapper command with the test session directory and logging policy.
-pub fn dapper_command(dapper_path: &str, subcommand: &str) -> Command {
-    let mut command = Command::new(dapper_path);
-    command.arg(subcommand);
+pub fn dapper_command(dapper: &DapperExecutable, subcommand: &str) -> Command {
+    let (program, host_subcommand) = match dapper {
+        DapperExecutable::Standalone(path) => (path, None),
+        DapperExecutable::Embedded {
+            host,
+            subcommand: host_subcommand,
+        } => (host, Some(host_subcommand)),
+    };
+    let mut command = Command::new(program);
+    command.args(host_subcommand).arg(subcommand);
     command.env(
         "DAPPER_SESSIONS_DIR",
         dapper_session::get_user_temp_dir().join("test_sessions"),
@@ -587,17 +595,16 @@ fn launch_stopped(mut dap_client: DapClient) -> Result<DapClient> {
 
 /// Runs a Dapper debug CLI command against an optional test scope.
 pub async fn run_debug_command(scope_id: Option<ScopeId>, args: &[&str]) -> Result<DebugCliOutput> {
-    let dapper_path = dapper_executable()?;
-    run_debug_command_with_binary(&dapper_path, scope_id, args).await
+    run_debug_command_with_binary(&dapper_executable()?, scope_id, args).await
 }
 
 /// Runs a debug CLI command using an explicit Dapper executable.
 pub async fn run_debug_command_with_binary(
-    dapper_path: &str,
+    dapper: &DapperExecutable,
     scope_id: Option<ScopeId>,
     args: &[&str],
 ) -> Result<DebugCliOutput> {
-    debug_command_output(dapper_path, scope_id, &[], args).await
+    debug_command_output(dapper, scope_id, &[], args).await
 }
 
 /// [`run_debug_command`] with `envs` set for this one command.
@@ -610,22 +617,16 @@ pub async fn run_debug_command_with_env(
 }
 
 async fn debug_command_output(
-    dapper_path: &str,
+    dapper: &DapperExecutable,
     scope_id: Option<ScopeId>,
     envs: &[(&str, &str)],
     args: &[&str],
 ) -> Result<DebugCliOutput> {
-    let mut command = TokioCommand::new(dapper_path);
-    command.arg("debug");
+    let mut command = TokioCommand::from(dapper_command(dapper, "debug"));
     if let Some(scope) = scope_id {
         command.arg("--scope-id").arg(scope.as_str());
     }
     command.args(args);
-    command.env(
-        "DAPPER_SESSIONS_DIR",
-        dapper_session::get_user_temp_dir().join("test_sessions"),
-    );
-    command.env("DAPPER_DISABLE_SCUBA", "1");
     command.envs(envs.iter().copied());
     command.kill_on_drop(true);
 
@@ -662,7 +663,7 @@ pub async fn spawn_proxy_from_config(
 
 /// [`spawn_proxy_from_config`] with an explicit Dapper executable.
 pub async fn spawn_proxy_from_config_with_binary(
-    dapper_path: &str,
+    dapper: &DapperExecutable,
     config: &DebugSessionConfig,
     scope_id: &ScopeId,
 ) -> Result<(Child, NamedTempFile, AdapterLog)> {
@@ -672,17 +673,11 @@ pub async fn spawn_proxy_from_config_with_binary(
 
     let adapter_log = AdapterLog::new()?;
 
-    let child = TokioCommand::new(dapper_path)
-        .arg("proxy")
+    let child = TokioCommand::from(dapper_command(dapper, "proxy"))
         .arg("--scope-id")
         .arg(scope_id.as_str())
         .arg("from-config")
         .arg(config_file.path())
-        .env(
-            "DAPPER_SESSIONS_DIR",
-            dapper_session::get_user_temp_dir().join("test_sessions"),
-        )
-        .env("DAPPER_DISABLE_SCUBA", "1")
         .env("LLDBDAP_LOG", adapter_log.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -693,8 +688,9 @@ pub async fn spawn_proxy_from_config_with_binary(
     Ok((child, config_file, adapter_log))
 }
 
-pub(crate) fn dapper_executable() -> Result<String> {
+pub(crate) fn dapper_executable() -> Result<DapperExecutable> {
     std::env::var("DAPPER_TEST_EXECUTABLE")
+        .map(DapperExecutable::Standalone)
         .context("DAPPER_TEST_EXECUTABLE must name the Dapper binary")
 }
 
@@ -706,6 +702,8 @@ mod tests {
     use serde_json::json;
 
     use super::DapClient;
+    use super::DapperExecutable;
+    use super::dapper_command;
     use super::run_debug_command_with_binary;
 
     fn client_running(command: Command) -> DapClient {
@@ -864,7 +862,12 @@ mod tests {
             .expect("should make the stand-in executable");
 
         let Err(error) = run_debug_command_with_binary(
-            hung_dapper.to_str().expect("temp paths should be UTF-8"),
+            &DapperExecutable::Standalone(
+                hung_dapper
+                    .to_str()
+                    .expect("temp paths should be UTF-8")
+                    .to_owned(),
+            ),
             None,
             &["threads"],
         )
@@ -876,6 +879,24 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "`dapper debug threads` did not finish within 90s"
+        );
+    }
+
+    #[test]
+    fn an_embedded_dapper_runs_behind_its_host_subcommand() {
+        let command = dapper_command(
+            &DapperExecutable::Embedded {
+                host: "/opt/fdb".to_owned(),
+                subcommand: "dapper".to_owned(),
+            },
+            "proxy",
+        );
+
+        assert_eq!(command.get_program(), "/opt/fdb");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["dapper", "proxy"],
+            "the host's subcommand comes before Dapper's own"
         );
     }
 }

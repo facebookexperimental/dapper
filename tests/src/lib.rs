@@ -29,6 +29,7 @@ mod harness;
 pub use harness::AdapterCommand;
 pub use harness::AdapterLog;
 pub use harness::DapClient;
+pub use harness::DapperExecutable;
 pub use harness::DebugCliOutput;
 pub use harness::RealAdapterProfile;
 pub use harness::adapter_command;
@@ -80,24 +81,22 @@ pub async fn create_mcp_client_with_json(
 
 /// Starts an MCP server using an explicit Dapper executable.
 pub async fn create_mcp_client_with_binary(
-    dapper_path: &str,
+    dapper: &DapperExecutable,
     scope_id: Option<ScopeId>,
     toolset: Option<BuiltinToolset>,
 ) -> Result<McpClient> {
-    spawn_mcp_client(dapper_path, scope_id, toolset, OutputFormat::Plaintext).await
+    spawn_mcp_client(dapper, scope_id, toolset, OutputFormat::Plaintext).await
 }
 
 async fn spawn_mcp_client(
-    dapper_path: &str,
+    dapper: &DapperExecutable,
     scope_id: Option<ScopeId>,
     toolset: Option<BuiltinToolset>,
     output_format: OutputFormat,
 ) -> Result<McpClient> {
-    let dapper_path = dapper_path.to_owned();
     let service = ()
         .serve(TokioChildProcess::new(
-            Command::new(dapper_path).configure(|command| {
-                command.arg("mcp");
+            Command::from(dapper_command(dapper, "mcp")).configure(|command| {
                 if let Some(scope) = &scope_id {
                     command.arg("--scope-id").arg(scope.as_str());
                 }
@@ -111,10 +110,6 @@ async fn spawn_mcp_client(
                     OutputFormat::Plaintext => {}
                 }
 
-                command.env(
-                    "DAPPER_SESSIONS_DIR",
-                    dapper_session::get_user_temp_dir().join("test_sessions"),
-                );
                 // The child is a non-test build and would otherwise read the
                 // developer's real config; this directory is never created, so
                 // it falls back to defaults.
@@ -124,7 +119,6 @@ async fn spawn_mcp_client(
                         .join(format!("dapper-e2e-absent-config-{}", std::process::id())),
                 );
                 command.env_remove("DAPPER_OUTPUT_JSON");
-                command.env("DAPPER_DISABLE_SCUBA", "1");
             }),
         )?)
         .await?;

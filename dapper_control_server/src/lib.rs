@@ -18,6 +18,7 @@ use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::protocol as dap;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_proxy_server::ControlPlaneStatus;
@@ -63,8 +64,15 @@ impl DapperControlPlaneServiceImpl {
 
 #[async_trait]
 impl DapperControlPlane for DapperControlPlaneServiceImpl {
-    async fn eval_repl(&self, command: &str, frame_id: Option<FrameId>) -> anyhow::Result<String> {
-        self.proxy_client.repl(command.to_owned(), frame_id).await
+    async fn eval_repl(
+        &self,
+        command: &str,
+        frame_id: Option<FrameId>,
+        context: EvaluateContext,
+    ) -> anyhow::Result<String> {
+        self.proxy_client
+            .evaluate(command.to_owned(), frame_id, context)
+            .await
     }
 
     async fn stop(&self) -> anyhow::Result<()> {

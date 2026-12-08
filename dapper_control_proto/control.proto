@@ -10,6 +10,9 @@ package dapper.control;
 message EvalRequest {
   string command = 1;
   optional int64 frame_id = 2;
+  // The DAP evaluate context (`repl`, `watch`, `hover`, ...); unset means
+  // `repl`.
+  optional string context = 3;
 }
 
 message EvalResponse {

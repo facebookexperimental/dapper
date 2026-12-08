@@ -51,6 +51,7 @@ use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::protocol::DapRequestRejected;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_session::CapabilitiesResult;
@@ -225,9 +226,17 @@ where
     ) -> Result<Response<EvalResponse>, Status> {
         to_tonic(async {
             let control_plane = self.control_plane(&request);
-            let EvalRequest { command, frame_id } = request.into_inner();
+            let EvalRequest {
+                command,
+                frame_id,
+                context,
+            } = request.into_inner();
             let response = control_plane
-                .eval_repl(&command, frame_id.map(Into::into))
+                .eval_repl(
+                    &command,
+                    frame_id.map(Into::into),
+                    evaluate_context(context),
+                )
                 .await?;
             Ok(EvalResponse { response })
         })
@@ -593,6 +602,16 @@ fn error_status(e: &anyhow::Error) -> Status {
     Status::with_metadata(Code::Unknown, message, metadata)
 }
 
+/// The evaluate context an `EvalRequest` names. A client that predates the
+/// field sends none and gets the REPL, as it always did.
+fn evaluate_context(name: Option<String>) -> EvaluateContext {
+    let Some(name) = name else {
+        return EvaluateContext::Repl;
+    };
+    serde_json::from_value(serde_json::Value::String(name))
+        .expect("should parse any name: one DAP does not list is `Other`")
+}
+
 /// Unwraps the error text `to_tonic` sends as an `Unknown` status, as the
 /// error type of its [`ErrorKind`] when it is classified as one. Any other
 /// status (e.g. a local transport failure, which has a source) keeps tonic's
@@ -923,12 +942,18 @@ impl DapperControlPlaneClient {
 
 #[async_trait::async_trait]
 impl DapperControlPlane for DapperControlPlaneClient {
-    async fn eval_repl(&self, command: &str, frame_id: Option<FrameId>) -> anyhow::Result<String> {
+    async fn eval_repl(
+        &self,
+        command: &str,
+        frame_id: Option<FrameId>,
+        context: EvaluateContext,
+    ) -> anyhow::Result<String> {
         let mut client = self.get_client().await?;
         let EvalResponse { response } = client
             .eval_repl(EvalRequest {
                 command: command.to_owned(),
                 frame_id: frame_id.map(Into::into),
+                context: Some(context.to_string()),
             })
             .await
             .map_err(status_error)?
@@ -1195,6 +1220,7 @@ mod tests {
     use dapper_dap_protocol::responses::ThreadsResponseBody;
     use dapper_session::SessionInfo;
     use enumset::EnumSet;
+    use prost::Message;
     use tokio::sync::Notify;
 
     use super::*;
@@ -1271,6 +1297,7 @@ mod tests {
             &self,
             command: &str,
             frame_id: Option<FrameId>,
+            context: EvaluateContext,
         ) -> anyhow::Result<String> {
             if command == FAILING_EVAL_COMMAND {
                 anyhow::bail!(FAILING_EVAL_ERROR);
@@ -1278,9 +1305,13 @@ mod tests {
             if command == LARGE_EVAL_COMMAND {
                 return Ok("x".repeat(LARGE_EVAL_LEN));
             }
+            let context = match context {
+                EvaluateContext::Repl => String::new(),
+                other => format!(" in {other}"),
+            };
             match frame_id {
-                Some(fid) => Ok(format!("eval result for: {command} (frame {fid})")),
-                None => Ok(format!("eval result for: {command}")),
+                Some(fid) => Ok(format!("eval result for: {command} (frame {fid}){context}")),
+                None => Ok(format!("eval result for: {command}{context}")),
             }
         }
 
@@ -1568,6 +1599,102 @@ mod tests {
         Ok(specs)
     }
 
+    /// `EvalRequest` as proxies and clients released before `context` (field 3)
+    /// know it: the wire shape a mixed-version pair must keep agreeing on.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct EvalRequestBeforeContext {
+        #[prost(string, tag = "1")]
+        command: String,
+        #[prost(int64, optional, tag = "2")]
+        frame_id: Option<i64>,
+    }
+
+    #[test]
+    fn an_older_proxy_reads_a_newer_clients_eval_request_and_drops_its_context() {
+        let newer = EvalRequest {
+            command: "i".to_owned(),
+            frame_id: Some(2),
+            context: Some("watch".to_owned()),
+        };
+
+        let read = EvalRequestBeforeContext::decode(newer.encode_to_vec().as_slice())
+            .expect("an older proxy should decode a request carrying a field it does not know");
+
+        assert_eq!(
+            read,
+            EvalRequestBeforeContext {
+                command: "i".to_owned(),
+                frame_id: Some(2),
+            },
+            "the command and frame must survive; the unknown context is skipped, so it evaluates in the REPL"
+        );
+    }
+
+    #[test]
+    fn a_newer_proxy_reads_an_older_clients_eval_request_as_the_repl() {
+        let older = EvalRequestBeforeContext {
+            command: "step".to_owned(),
+            frame_id: None,
+        };
+
+        let read = EvalRequest::decode(older.encode_to_vec().as_slice())
+            .expect("a newer proxy should decode a request without the context field");
+
+        assert_eq!(read.command, "step");
+        assert_eq!(read.context, None, "an older client never sets field 3");
+        assert_eq!(
+            evaluate_context(read.context),
+            EvaluateContext::Repl,
+            "an older client's eval must keep evaluating in the REPL"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_clients_eval_without_a_context_is_answered_from_the_repl()
+    -> anyhow::Result<()> {
+        let server = TestServer::new(Arc::new(AtomicBool::new(false)));
+        let control_plane_server = serve(None, server, Policy::UNRESTRICTED).await?;
+        let channel = Endpoint::try_from(format!(
+            "http://127.0.0.1:{}",
+            control_plane_server.port.get()
+        ))?
+        .connect_lazy();
+
+        let answer = control_plane_client(channel, OverrideTokenInterceptor::default())
+            .eval_repl(EvalRequest {
+                command: "step".to_owned(),
+                frame_id: None,
+                context: None,
+            })
+            .await;
+        control_plane_server.handle.abort();
+
+        assert_eq!(
+            answer?.into_inner().response,
+            "eval result for: step",
+            "a request with no context, as an older client sends it, must reach the server as the REPL"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_eval_request_without_a_context_evaluates_in_the_repl() {
+        assert_eq!(evaluate_context(None), EvaluateContext::Repl);
+        assert_eq!(
+            evaluate_context(Some("watch".to_owned())),
+            EvaluateContext::Watch
+        );
+        assert_eq!(
+            evaluate_context(Some("repl".to_owned())),
+            EvaluateContext::Repl
+        );
+        assert_eq!(
+            evaluate_context(Some("someAdapterContext".to_owned())),
+            EvaluateContext::Other("someAdapterContext".to_owned()),
+            "a context DAP does not list still reaches the adapter"
+        );
+    }
+
     #[tokio::test]
     async fn expansion_survives_the_grpc_round_trip() -> anyhow::Result<()> {
         let server = TestServer::new(Arc::new(AtomicBool::new(false)));
@@ -1711,11 +1838,23 @@ mod tests {
         client.stop().await?;
         assert!(stop_was_called.load(Ordering::Relaxed));
 
-        let eval_result = client.eval_repl("step", None).await?;
+        let eval_result = client
+            .eval_repl("step", None, EvaluateContext::Repl)
+            .await?;
         assert_eq!(eval_result, "eval result for: step");
 
-        let eval_with_frame_result = client.eval_repl("step", Some(2.into())).await?;
+        let eval_with_frame_result = client
+            .eval_repl("step", Some(2.into()), EvaluateContext::Repl)
+            .await?;
         assert_eq!(eval_with_frame_result, "eval result for: step (frame 2)");
+
+        let watch_result = client
+            .eval_repl("i", Some(2.into()), EvaluateContext::Watch)
+            .await?;
+        assert_eq!(
+            watch_result, "eval result for: i (frame 2) in watch",
+            "the evaluate context should reach the server"
+        );
 
         let (threads, threads_ctx) = client.threads(Expansion::ALL).await?.into_parts();
         assert_eq!(threads.threads.len(), 1);
@@ -1888,7 +2027,9 @@ mod tests {
         )
         .await?;
         let client = DapperControlPlaneClient::for_port(control_plane_server.port);
-        let result = client.eval_repl(FAILING_EVAL_COMMAND, None).await;
+        let result = client
+            .eval_repl(FAILING_EVAL_COMMAND, None, EvaluateContext::Repl)
+            .await;
         control_plane_server.handle.abort();
 
         let err = result.expect_err("the server's eval_repl should fail");
@@ -1905,8 +2046,12 @@ mod tests {
         )
         .await?;
         let client = DapperControlPlaneClient::for_port(control_plane_server.port);
-        let large = client.eval_repl(LARGE_EVAL_COMMAND, None).await;
-        let cached = client.eval_repl(LARGE_EVAL_COMMAND, None).await;
+        let large = client
+            .eval_repl(LARGE_EVAL_COMMAND, None, EvaluateContext::Repl)
+            .await;
+        let cached = client
+            .eval_repl(LARGE_EVAL_COMMAND, None, EvaluateContext::Repl)
+            .await;
         control_plane_server.handle.abort();
 
         assert_eq!(large?.len(), LARGE_EVAL_LEN);
@@ -2080,7 +2225,10 @@ mod tests {
 
         for (result, refusal) in [
             (
-                client.eval_repl("x", None).await.map(drop),
+                client
+                    .eval_repl("x", None, EvaluateContext::Repl)
+                    .await
+                    .map(drop),
                 "`eval_repl` needs evaluate,",
             ),
             (client.stop().await, "`stop` needs stop,"),
@@ -2172,7 +2320,10 @@ mod tests {
         assert!(stop_was_called.load(Ordering::Relaxed));
 
         assert_refused(
-            client.eval_repl("x", None).await.map(drop),
+            client
+                .eval_repl("x", None, EvaluateContext::Repl)
+                .await
+                .map(drop),
             "`eval_repl` needs evaluate,",
         );
         Ok(())

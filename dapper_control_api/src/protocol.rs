@@ -7,6 +7,7 @@ use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_session::CapabilitiesResult;
 use dapper_session::Expansion;
@@ -25,8 +26,14 @@ use crate::ControlPlaneResult;
 
 #[async_trait::async_trait]
 pub trait DapperControlPlane: Send + Sync {
-    /// Evaluate a REPL command
-    async fn eval_repl(&self, command: &str, frame_id: Option<FrameId>) -> anyhow::Result<String>;
+    /// Evaluate an expression or command in the given DAP evaluate context
+    /// (`Repl` for a debugger console command, `Watch` for the value alone).
+    async fn eval_repl(
+        &self,
+        command: &str,
+        frame_id: Option<FrameId>,
+        context: EvaluateContext,
+    ) -> anyhow::Result<String>;
 
     /// Request the server to shutdown
     async fn stop(&self) -> anyhow::Result<()>;

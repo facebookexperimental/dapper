@@ -325,11 +325,16 @@ impl ProxyClient {
         })
     }
 
-    pub async fn repl(&self, cmd: String, frame_id: Option<FrameId>) -> anyhow::Result<String> {
+    pub async fn evaluate(
+        &self,
+        cmd: String,
+        frame_id: Option<FrameId>,
+        context: EvaluateContext,
+    ) -> anyhow::Result<String> {
         let request = dap::Request::new(RequestCommand::Evaluate(EvaluateArguments {
             expression: cmd,
             frame_id,
-            context: Some(EvaluateContext::Repl),
+            context: Some(context),
             ..Default::default()
         }));
 
@@ -1914,8 +1919,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_evaluate_uses_the_longer_evaluate_timeout() {
-        let (err, elapsed) =
-            unanswered(async |client| client.repl("x".to_owned(), None).await).await;
+        let (err, elapsed) = unanswered(async |client| {
+            client
+                .evaluate("x".to_owned(), None, EvaluateContext::Repl)
+                .await
+        })
+        .await;
 
         assert!(err.downcast_ref::<RequestTimedOutError>().is_some());
         assert_eq!(
@@ -2218,7 +2227,10 @@ mod tests {
         let (client, rx) = make_client_with_caps(None);
         spawn_next_response_mock(rx);
 
-        let err = client.repl("x".to_owned(), None).await.unwrap_err();
+        let err = client
+            .evaluate("x".to_owned(), None, EvaluateContext::Repl)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Unexpected response body for evaluate: got `next`"

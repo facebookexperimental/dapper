@@ -623,6 +623,7 @@ dependencies = [
  "dapper_tracing",
  "enumset",
  "indexmap 2.14.2",
+ "prost",
  "serde",
  "serde_json",
  "strum",

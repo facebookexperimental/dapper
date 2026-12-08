@@ -20,6 +20,7 @@ use dapper_dap_protocol::data_types::StackFrame;
 use dapper_dap_protocol::data_types::Thread;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::protocol::DapRequestRejected;
 use dapper_dap_protocol::responses::ReadMemoryResponseBody;
 use dapper_session::CapabilitiesResult;
@@ -1782,7 +1783,12 @@ impl FakeControlPlane {
 
 #[async_trait::async_trait]
 impl DapperControlPlane for FakeControlPlane {
-    async fn eval_repl(&self, _: &str, _: Option<FrameId>) -> anyhow::Result<String> {
+    async fn eval_repl(
+        &self,
+        _: &str,
+        _: Option<FrameId>,
+        _: EvaluateContext,
+    ) -> anyhow::Result<String> {
         let Some(message) = self.eval_rejection.clone() else {
             return unfaked();
         };

@@ -21,12 +21,33 @@ use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_session::Expansion;
 use dapper_session::NavigationType;
 use dapper_session::SessionStore;
 
 use crate::commands::SessionTarget;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum EvalContext {
+    /// A debugger console command; LLDB answers in its console form, `(int) $0 = 5`.
+    Repl,
+    /// An expression in a watch view; the adapter answers with the value alone, `5`.
+    Watch,
+    /// An expression under the pointer (requires `supportsEvaluateForHovers`).
+    Hover,
+}
+
+impl From<EvalContext> for EvaluateContext {
+    fn from(context: EvalContext) -> Self {
+        match context {
+            EvalContext::Repl => EvaluateContext::Repl,
+            EvalContext::Watch => EvaluateContext::Watch,
+            EvalContext::Hover => EvaluateContext::Hover,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum StepType {
@@ -66,6 +87,10 @@ enum DebugCommands {
         /// Stack frame ID in which to evaluate the expression
         #[arg(long)]
         frame_id: Option<FrameId>,
+        /// The DAP evaluate context. A session started by an older dapper
+        /// ignores it and evaluates in the REPL.
+        #[arg(long, value_enum, default_value_t = EvalContext::Repl)]
+        context: EvalContext,
     },
     /// List all threads in the debugged process
     Threads {},
@@ -265,9 +290,13 @@ impl Debug {
                 client.stop().await?;
                 try_println(format_args!("Stopped the debug session."))?;
             }
-            DebugCommands::Eval { command, frame_id } => {
+            DebugCommands::Eval {
+                command,
+                frame_id,
+                context,
+            } => {
                 let result = client
-                    .eval_repl(&command, frame_id)
+                    .eval_repl(&command, frame_id, context.into())
                     .await
                     .context("Error evaluating command")?;
                 let result = ControlPlaneResult {

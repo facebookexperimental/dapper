@@ -25,6 +25,7 @@ use dapper_control_api::RenderedResponse;
 use dapper_control_api::render;
 use dapper_control_api::resolve_unique_session;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::requests::ReadMemoryArguments;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_dap_protocol::requests::WriteMemoryArguments;
@@ -746,7 +747,9 @@ Example:
             "Error evaluating expression",
             async |c| {
                 Ok(ControlPlaneResult {
-                    result: c.eval_repl(&expression, frame_id).await?,
+                    result: c
+                        .eval_repl(&expression, frame_id, EvaluateContext::Repl)
+                        .await?,
                     context: None,
                 })
             },

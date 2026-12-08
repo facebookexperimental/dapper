@@ -15,6 +15,7 @@ use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::EvaluateContext;
 use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::events::ExitedEventBody;
 use dapper_dap_protocol::events::StoppedEventBody;
@@ -259,9 +260,14 @@ impl<T> DapperControlPlane for Enforced<T>
 where
     T: DapperControlPlane,
 {
-    async fn eval_repl(&self, command: &str, frame_id: Option<FrameId>) -> anyhow::Result<String> {
+    async fn eval_repl(
+        &self,
+        command: &str,
+        frame_id: Option<FrameId>,
+        context: EvaluateContext,
+    ) -> anyhow::Result<String> {
         self.check("eval_repl", Operation::Evaluate)?;
-        self.inner.eval_repl(command, frame_id).await
+        self.inner.eval_repl(command, frame_id, context).await
     }
 
     async fn stop(&self) -> anyhow::Result<()> {

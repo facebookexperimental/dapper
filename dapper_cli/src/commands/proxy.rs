@@ -297,7 +297,8 @@ impl Proxy {
         // Create DAP client based on mode:
         // - Headless mode (debug_request present): use in-memory channel with SessionInitializer
         // - Normal mode: use TCP server or stdio for external IDE client
-        let (dap_client, mut initializer_handle) = if session_config.debug_request.is_some() {
+        let is_headless = session_config.debug_request.is_some();
+        let (dap_client, mut initializer_handle) = if is_headless {
             // Headless mode: create in-memory channel pair
             tracing::info!("Running in headless mode (no external DAP client)");
             let (server_channel, client_channel) = DuplexChannel::in_memory(64 * 1024);
@@ -383,6 +384,30 @@ impl Proxy {
             Ok(server) => {
                 tracing::info!("Control plane started on port: {}", server.port);
                 Some(server)
+            }
+            Err(e) if is_headless => {
+                tracing::error!(
+                    "Failed to start control plane in headless mode: {:#}; shutting down",
+                    e
+                );
+                Self::graceful_shutdown(
+                    &cleanup_client,
+                    &proxy_server_abort,
+                    child_teardown_hook.as_ref(),
+                )
+                .await;
+                if let Some(handle) = initializer_handle.take() {
+                    handle.abort();
+                }
+                let _ = proxy_server_handle.await;
+                if let (Some(store), Some(session)) = (
+                    &sessions,
+                    cleanup_client.debug_session_tracker().get_session_info(),
+                ) && let Err(delete_err) = store.delete(&session)
+                {
+                    tracing::warn!("{}", delete_err);
+                }
+                return Err(e.context("Failed to start control plane in headless mode"));
             }
             Err(e) => {
                 tracing::warn!(
@@ -594,6 +619,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use clap::Parser;
+    use dapper_session::config::DebugRequest;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
@@ -1319,5 +1345,64 @@ mod tests {
             "control-plane stop cancellation must exit 0 without waiting for the initializer"
         );
         pending_abort.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_proxy_fails_when_control_plane_cannot_start() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _accepted = backend_listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("session.json");
+        let session_config = DebugSessionConfig::builder()
+            .spawn_config(SpawnConfig::Tcp(TcpSpawnConfig { addr: backend_addr }))
+            .debug_request(DebugRequest::Launch(
+                serde_json::from_value(serde_json::json!({ "program": "/tmp/dummy" })).unwrap(),
+            ))
+            .build();
+        tokio::fs::write(
+            &config_path,
+            serde_json::to_string(&session_config).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let proxy = Proxy {
+            control_port: occupied_port,
+            client_port: None,
+            scope_id: None,
+            parent_session_id: None,
+            allow: None,
+            backend: BackendMode::FromConfig {
+                config_file: config_path,
+                #[cfg(unix)]
+                events_fd: None,
+            },
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            proxy.run(
+                &SessionId::from("headless-control-plane-conflict"),
+                DapperConfig::default(),
+                Reentry::Standalone,
+            ),
+        )
+        .await
+        .expect("headless proxy must not hang when control plane fails to start");
+        accept_task.abort();
+        drop(occupied);
+
+        let err = result.expect_err("control plane bind failure in headless mode must be fatal");
+        assert!(
+            format!("{err:#}").contains("Failed to start control plane in headless mode"),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -242,9 +242,15 @@ impl ProxyClient {
         let is_cancel = matches!(request.command, RequestCommand::Cancel(_));
         let sent_seq = std::sync::OnceLock::new();
         let exchange = async {
-            let ListenerPayload { seq, mut messages } = self.send_message(request).await?;
+            let ListenerPayload {
+                seq,
+                response,
+                messages,
+            } = self.send_message(request).await?;
             let _ = sent_seq.set(seq);
-            let response = helpers::wait_for_response(seq, &mut messages).await?;
+            let response = response
+                .await
+                .context("Failed to receive a response from the server")?;
             response.check_success()?;
             Ok((response, messages))
         };
@@ -971,28 +977,6 @@ pub(crate) mod helpers {
         (show, total > show)
     }
 
-    pub async fn wait_for_response(
-        seq: Seq,
-        messages: &mut broadcast::Receiver<Arc<dap::Message>>,
-    ) -> anyhow::Result<dap::Response> {
-        loop {
-            match messages.recv().await {
-                Ok(message) => {
-                    // Check if this is a DAP response message with matching request_seq
-                    if let dap::Message::Response(response) = message.as_ref()
-                        && response.request_seq == seq
-                    {
-                        return Ok(response.clone());
-                    }
-                    // If it's not the response we're looking for, continue waiting
-                }
-                Err(err) => {
-                    return Err(err).context("Failed to receive a response from the server");
-                }
-            }
-        }
-    }
-
     /// Wait for specific DAP events with an optional timeout
     ///
     /// If timeout is None, waits indefinitely. If timeout is Some(duration), waits up to that
@@ -1112,12 +1096,12 @@ pub(crate) fn merge_exception_filters(
 
 #[derive(Debug)]
 pub struct ListenerPayload {
-    /// Sequence number of the message submitted to the backend.
-    /// This could be a real sequence number for the request messages or 0 for
-    /// other types of messages, and is implementation dependent.
+    /// The seq the request was sent to the adapter with.
     pub seq: Seq,
+    /// The adapter's response to the request.
+    pub response: oneshot::Receiver<dap::Response>,
     /// Messages relayed from the adapter, plus injected events, starting just before the
-    /// request was sent so its response can't be missed.
+    /// request was sent so follow-up events can't be missed.
     /// Uses Arc<Message> so receivers get a cheap refcount clone instead of deep-cloning.
     pub messages: broadcast::Receiver<Arc<dap::Message>>,
 }
@@ -1243,28 +1227,14 @@ mod tests {
             })
             .collect();
 
-        let (messages_tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-        let messages = messages_tx.subscribe();
-        messages_tx
-            .send(Arc::new(
-                dap::Response {
-                    seq: Seq(1),
-                    request_seq,
-                    success: true,
-                    message: None,
-                    body: ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
-                        breakpoints,
-                        ..Default::default()
-                    }),
-                }
-                .into(),
-            ))
-            .expect("response receiver should remain open");
         result
-            .send(ListenerPayload {
-                seq: request_seq,
-                messages,
-            })
+            .send(answered(
+                request_seq,
+                ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
+                    breakpoints,
+                    ..Default::default()
+                }),
+            ))
             .expect("client should wait for the response");
         specs
     }
@@ -1453,6 +1423,27 @@ mod tests {
         assert_eq!(ids, vec!["raised", "thrown", "uncaught"]);
     }
 
+    /// The reply to a request the mock adapter answers with `body`. Its
+    /// broadcast sender is dropped, so waiting for follow-up events fails.
+    fn answered(request_seq: Seq, body: ResponseBody) -> ListenerPayload {
+        let (response_tx, response) = oneshot::channel();
+        response_tx
+            .send(dap::Response {
+                seq: Seq(2),
+                request_seq,
+                success: true,
+                message: None,
+                body,
+            })
+            .expect("the response receiver is still held");
+        let (_, messages) = broadcast::channel::<Arc<dap::Message>>(16);
+        ListenerPayload {
+            seq: request_seq,
+            response,
+            messages,
+        }
+    }
+
     fn make_response(request_seq: Seq) -> dap::Message {
         dap::Response {
             seq: Seq(1),
@@ -1475,48 +1466,6 @@ mod tests {
             ..Default::default()
         }))
         .into()
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_response_finds_matching_seq() {
-        let (tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-        let mut rx = tx.subscribe();
-
-        // Send an event (should be skipped), a non-matching response, then the matching one
-        tx.send(Arc::new(make_event())).unwrap();
-        tx.send(Arc::new(make_response(Seq(99)))).unwrap();
-        tx.send(Arc::new(make_response(Seq(42)))).unwrap();
-
-        let response = helpers::wait_for_response(Seq(42), &mut rx).await.unwrap();
-        assert_eq!(response.request_seq, Seq(42));
-        assert!(response.success);
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_response_ignores_non_responses() {
-        let (tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-        let mut rx = tx.subscribe();
-
-        // Send several events before the matching response
-        tx.send(Arc::new(make_event())).unwrap();
-        tx.send(Arc::new(make_event())).unwrap();
-        tx.send(Arc::new(make_event())).unwrap();
-        tx.send(Arc::new(make_response(Seq(7)))).unwrap();
-
-        let response = helpers::wait_for_response(Seq(7), &mut rx).await.unwrap();
-        assert_eq!(response.request_seq, Seq(7));
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_response_channel_closed() {
-        let (tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-        let mut rx = tx.subscribe();
-
-        // Drop the sender — channel is closed
-        drop(tx);
-
-        let result = helpers::wait_for_response(Seq(1), &mut rx).await;
-        assert!(result.is_err(), "Should error when channel is closed");
     }
 
     #[tokio::test]
@@ -1640,25 +1589,32 @@ mod tests {
     fn spawn_next_response_mock(mut rx: mpsc::UnboundedReceiver<ProxyRequest>) {
         tokio::spawn(async move {
             if let Some(req) = rx.recv().await {
-                let (msg_tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-                let messages = msg_tx.subscribe();
-
-                let dap_req = &req.request;
-                let response = dap::Response {
-                    seq: Seq(2),
-                    request_seq: dap_req.seq,
-                    success: true,
-                    message: None,
-                    body: ResponseBody::Next,
-                };
-                msg_tx.send(Arc::new(response.into())).unwrap();
-
-                let _ = req.result.send(ListenerPayload {
-                    seq: dap_req.seq,
-                    messages,
-                });
+                let _ = req
+                    .result
+                    .send(answered(req.request.seq, ResponseBody::Next));
             }
         });
+    }
+
+    fn never_answered(
+        seq: Seq,
+    ) -> (
+        ListenerPayload,
+        (
+            oneshot::Sender<dap::Response>,
+            broadcast::Sender<Arc<dap::Message>>,
+        ),
+    ) {
+        let (response_tx, response) = oneshot::channel();
+        let (msg_tx, messages) = broadcast::channel::<Arc<dap::Message>>(16);
+        (
+            ListenerPayload {
+                seq,
+                response,
+                messages,
+            },
+            (response_tx, msg_tx),
+        )
     }
 
     /// Accepts every request but never answers, keeping the response stream
@@ -1680,12 +1636,9 @@ mod tests {
                     .lock()
                     .expect("request recorder mutex should not be poisoned")
                     .push(dap_req.clone());
-                let (msg_tx, messages) = broadcast::channel::<Arc<dap::Message>>(16);
-                senders.push(msg_tx);
-                let _ = req.result.send(ListenerPayload {
-                    seq: dap_req.seq,
-                    messages,
-                });
+                let (payload, payload_senders) = never_answered(dap_req.seq);
+                senders.push(payload_senders);
+                let _ = req.result.send(payload);
             }
         });
         received
@@ -1843,10 +1796,9 @@ mod tests {
                     held_cancels.push(req);
                     continue;
                 }
-                let seq = req.request.seq;
-                let (msg_tx, messages) = broadcast::channel::<Arc<dap::Message>>(16);
-                senders.push(msg_tx);
-                let _ = req.result.send(ListenerPayload { seq, messages });
+                let (payload, payload_senders) = never_answered(req.request.seq);
+                senders.push(payload_senders);
+                let _ = req.result.send(payload);
             }
         });
 
@@ -2009,20 +1961,7 @@ mod tests {
                 };
                 commands.push(dap_req.command_name().to_owned());
 
-                let (msg_tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-                let messages = msg_tx.subscribe();
-                let response = dap::Response {
-                    seq: Seq(2),
-                    request_seq: dap_req.seq,
-                    success: true,
-                    message: None,
-                    body,
-                };
-                msg_tx.send(Arc::new(response.into())).unwrap();
-                let _ = req.result.send(ListenerPayload {
-                    seq: dap_req.seq,
-                    messages,
-                });
+                let _ = req.result.send(answered(dap_req.seq, body));
             }
             commands
         })

@@ -22,6 +22,7 @@ use dapper_session::SessionStore;
 use dapper_tracing::events::TelemetryEvent;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::backend::Backend;
@@ -123,6 +124,46 @@ fn translate_cancel(request: &mut dap::Request, remapper: &MessageRemapper) {
             client_request_id = referenced_client_seq,
             "cancel references unknown client request_id (response may have already arrived); dropping it"
         );
+    }
+}
+
+/// Hands the adapter's responses to the secondary clients waiting for them,
+/// keyed by the request's backend seq. A response waits for its client however
+/// much other traffic the adapter sends meanwhile.
+#[derive(Clone, Default)]
+struct PendingReplies {
+    inner: Arc<Mutex<PendingRepliesInner>>,
+}
+
+#[derive(Default)]
+struct PendingRepliesInner {
+    responses: HashMap<BackendSeq, oneshot::Sender<dap::Response>>,
+}
+
+impl PendingReplies {
+    fn locked(&self) -> std::sync::MutexGuard<'_, PendingRepliesInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call before the request is written, so its response can't arrive first.
+    fn register(&self, seq: BackendSeq) -> oneshot::Receiver<dap::Response> {
+        let (response_tx, response) = oneshot::channel();
+        let mut inner = self.locked();
+        inner.responses.retain(|_, waiter| !waiter.is_closed());
+        inner.responses.insert(seq, response_tx);
+        response
+    }
+
+    fn route(&self, message: &Message) {
+        if let Message::Response(response) = message {
+            let waiter = self
+                .locked()
+                .responses
+                .remove(&BackendSeq(response.request_seq));
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(response.clone());
+            }
+        }
     }
 }
 
@@ -228,6 +269,7 @@ impl ProxyServer {
         // Shared sequence counter so the main-client path and the
         // secondary-client path never collide on backend seq numbers.
         let backend_seq = Arc::new(AtomicI64::new(1));
+        let pending_replies = PendingReplies::default();
 
         // The main client writes directly to the backend via the shared
         // writer, bypassing the mpsc→oneshot round-trip that secondary
@@ -248,6 +290,7 @@ impl ProxyServer {
             self.event_channel_rx,
             main_client_write,
             self.to_listeners_tx.clone(),
+            pending_replies.clone(),
             remapper,
             self.debug_session_tracker.clone(),
             self.session_stamp,
@@ -257,6 +300,7 @@ impl ProxyServer {
             self.to_backend_rx,
             shared_backend_write,
             self.to_listeners_tx.clone(),
+            pending_replies,
             backend_seq,
             self.debug_session_tracker.clone(),
         );
@@ -298,6 +342,7 @@ impl ProxyServer {
         mut to_backend_rx: mpsc::UnboundedReceiver<ProxyRequest>,
         backend_write: SharedBackendWriter,
         to_listeners_tx: broadcast::Sender<Arc<Message>>,
+        pending_replies: PendingReplies,
         backend_seq: Arc<AtomicI64>,
         debug_session_tracker: DebugSessionTracker,
     ) -> anyhow::Result<()> {
@@ -321,6 +366,7 @@ impl ProxyServer {
             // from any external source (e.g. an MCP tool input piping a
             // user-specified seq) through this path without translation. See
             // the doc on `translate_cancel` for the matching invariant.
+            let response = pending_replies.register(BackendSeq(seq));
             debug_session_tracker.track_execution_request_to_backend(&request);
             let msg: Message = request.into();
             debug_session_tracker.track_message_from_client(&msg, ClientType::Secondary);
@@ -329,6 +375,7 @@ impl ProxyServer {
 
             let payload = ListenerPayload {
                 seq,
+                response,
                 messages: listener,
             };
             if let Err(r) = result.send(payload) {
@@ -339,11 +386,16 @@ impl ProxyServer {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transitional until broadcast removal"
+    )]
     async fn backend_to_main_client_and_listeners(
         backend_read: ReadChannel,
         mut event_channel_rx: mpsc::UnboundedReceiver<Message>,
         mut main_client: WriteChannel,
         to_listeners_tx: broadcast::Sender<Arc<Message>>,
+        pending_replies: PendingReplies,
         remapper: MessageRemapper,
         debug_session_tracker: DebugSessionTracker,
         session_stamp: Option<SessionId>,
@@ -383,6 +435,7 @@ impl ProxyServer {
             tracing::trace!(target: "dap", source = %source, message = ?message);
 
             Self::track_then_publish_message(&debug_session_tracker, &message, source, || {
+                pending_replies.route(&message);
                 // Avoid cloning nested DAP payloads when no listener is subscribed.
                 if to_listeners_tx.receiver_count() > 0 {
                     let _ = to_listeners_tx.send(Arc::new(message.clone()));
@@ -762,17 +815,14 @@ mod tests {
         assert!(tp.proxy_client.debug_session_tracker().is_stopped());
 
         let request = Request::new(command);
-        let ListenerPayload { mut messages, .. } =
-            tp.proxy_client.send_message(request).await.unwrap();
+        let reply = tp.proxy_client.send_message(request).await.unwrap();
         let forwarded_seq = tp.expect_backend_request().await.seq;
 
         tp.mock_backend
             .send(ok_response(forwarded_seq, response_body))
             .await
             .unwrap();
-        crate::client::helpers::wait_for_response(forwarded_seq, &mut messages)
-            .await
-            .unwrap();
+        reply.response.await.unwrap();
 
         let execution_state = tp
             .proxy_client
@@ -896,10 +946,7 @@ mod tests {
             thread_id: ThreadId(1),
             ..Default::default()
         }));
-        let ListenerPayload {
-            messages: mut secondary_messages,
-            ..
-        } = tp
+        let secondary_reply = tp
             .proxy_client
             .send_message(secondary_request)
             .await
@@ -939,9 +986,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        crate::client::helpers::wait_for_response(secondary_seq, &mut secondary_messages)
-            .await
-            .unwrap();
+        secondary_reply.response.await.unwrap();
 
         let state = tp
             .proxy_client
@@ -1190,12 +1235,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Secondary client receives the response through the listener
-        let mut messages = listener_payload.messages;
-        let response =
-            crate::client::helpers::wait_for_response(listener_payload.seq, &mut messages)
-                .await
-                .unwrap();
+        // Secondary client receives the response through its pending reply
+        let response = listener_payload.response.await.unwrap();
         assert!(response.success);
 
         // Main client should NOT receive this response (it wasn't from the main client)
@@ -1245,19 +1286,74 @@ mod tests {
             .await
             .unwrap();
 
-        let mut messages = listener_payload.messages;
-        let response = tokio::time::timeout(
-            Duration::from_secs(10),
-            crate::client::helpers::wait_for_response(listener_payload.seq, &mut messages),
-        )
-        .await
-        .expect("the request should fail at once instead of waiting for the dropped answer")
-        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), listener_payload.response)
+            .await
+            .expect("the request should fail at once instead of waiting for the dropped answer")
+            .unwrap();
         assert!(!response.success, "got {response:?}");
         assert!(
             response.error_message().contains("so dapper dropped it"),
             "the failure should say why, got: {}",
             response.error_message()
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_survive_any_amount_of_adapter_traffic() {
+        const BURST: usize = 10_000;
+        let mut tp = TestProxy::new();
+        let reply = tp
+            .proxy_client
+            .send_message(Request::new(RequestCommand::Threads))
+            .await
+            .unwrap();
+        let forwarded_seq = tp.expect_backend_request().await.seq;
+
+        let mut main_client = tp.main_client;
+        let main_client_reader = tokio::spawn(async move {
+            for _ in 0..BURST {
+                main_client.recv().await.unwrap().unwrap();
+            }
+        });
+        tp.mock_backend
+            .send(make_threads_response(forwarded_seq))
+            .await
+            .unwrap();
+        for line in 0..BURST {
+            tp.mock_backend
+                .send(
+                    Event::new(EventKind::Output(OutputEventBody {
+                        output: format!("line {line}\n"),
+                        ..Default::default()
+                    }))
+                    .into(),
+                )
+                .await
+                .unwrap();
+        }
+        main_client_reader
+            .await
+            .expect("the main client should get every event");
+
+        let response = reply
+            .response
+            .await
+            .expect("the response should wait for its client");
+        assert_eq!(response.request_seq, forwarded_seq);
+    }
+
+    #[test]
+    fn a_dropped_response_waiter_is_pruned_on_the_next_request() {
+        let replies = PendingReplies::default();
+        drop(replies.register(BackendSeq(Seq(1))));
+
+        let _waiting = replies.register(BackendSeq(Seq(2)));
+
+        let inner = replies.locked();
+        assert_eq!(
+            inner.responses.keys().collect::<Vec<_>>(),
+            [&BackendSeq(Seq(2))],
+            "only the response someone still waits for should be kept"
         );
     }
 

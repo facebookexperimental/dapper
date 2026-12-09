@@ -1396,7 +1396,6 @@ mod tests {
     use super::*;
     use crate::backend::Backend;
     use crate::client::ClientId;
-    use crate::client::ListenerPayload;
     use crate::client::ProxyClient;
     use crate::proxy::ProxyServer;
 
@@ -2608,11 +2607,12 @@ mod tests {
 
         handshake.await.expect("the handshake should finish");
         let disconnect = dap::Request::new(RequestCommand::Disconnect(None));
-        let ListenerPayload { seq, mut messages } = control_plane
+        let reply = control_plane
             .send_message(disconnect)
             .await
             .expect("the client's `disconnect` should reach the proxy");
-        crate::client::helpers::wait_for_response(seq, &mut messages)
+        reply
+            .response
             .await
             .expect("the client should get the adapter's answer");
 

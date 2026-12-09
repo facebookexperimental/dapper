@@ -303,47 +303,30 @@ impl ProxyServer {
     ) -> anyhow::Result<()> {
         while let Some(ProxyRequest {
             client_id,
-            message,
+            mut request,
             result,
         }) = to_backend_rx.recv().await
         {
-            tracing::debug!("Forwarding message to backend from client {client_id:?}: {message:?}");
+            tracing::debug!("Forwarding message to backend from client {client_id:?}: {request:?}");
 
-            let mut seq = Seq::default();
             let listener = to_listeners_tx.subscribe();
-            match message {
-                Message::Request(mut message) => {
-                    seq = Seq(backend_seq.fetch_add(1, SeqCst));
-                    message.seq = seq;
+            let seq = Seq(backend_seq.fetch_add(1, SeqCst));
+            request.seq = seq;
 
-                    // Secondary clients see backend seqs directly via
-                    // `ListenerPayload { seq, .. }` from previous
-                    // requests they made and are required to build any
-                    // seq references (e.g. `cancel.requestId`) using
-                    // those backend-frame values. There is no type-
-                    // level enforcement: do NOT forward `requestId`
-                    // values from any external source (e.g. an MCP
-                    // tool input piping a user-specified seq) through
-                    // this path without translation. See the doc on
-                    // `translate_cancel` for the matching invariant.
-                    debug_session_tracker.track_execution_request_to_backend(&message);
-                    let msg: Message = message.into();
-                    debug_session_tracker.track_message_from_client(&msg, ClientType::Secondary);
-                    tracing::trace!(target: "dap", source = %MessageSource::ControlPlane, message = ?msg);
-                    let mut writer = backend_write.lock().await;
-                    writer.send(msg).await?;
-                }
-                Message::Response(response) => {
-                    let msg: Message = response.into();
-                    tracing::trace!(target: "dap", source = %MessageSource::ControlPlane, message = ?msg);
+            // Secondary clients see backend seqs directly via
+            // `ListenerPayload { seq, .. }` from previous requests they made
+            // and are required to build any seq references (e.g.
+            // `cancel.requestId`) using those backend-frame values. There is
+            // no type-level enforcement: do NOT forward `requestId` values
+            // from any external source (e.g. an MCP tool input piping a
+            // user-specified seq) through this path without translation. See
+            // the doc on `translate_cancel` for the matching invariant.
+            debug_session_tracker.track_execution_request_to_backend(&request);
+            let msg: Message = request.into();
+            debug_session_tracker.track_message_from_client(&msg, ClientType::Secondary);
+            tracing::trace!(target: "dap", source = %MessageSource::ControlPlane, message = ?msg);
+            backend_write.lock().await.send(msg).await?;
 
-                    let mut writer = backend_write.lock().await;
-                    writer.send(msg).await?;
-                }
-                Message::Event(_) | Message::Custom(_) => {
-                    tracing::warn!("Unexpected message type from client {client_id:?}, ignoring");
-                }
-            }
             let payload = ListenerPayload {
                 seq,
                 messages: listener,
@@ -780,7 +763,7 @@ mod tests {
 
         let request = Request::new(command);
         let ListenerPayload { mut messages, .. } =
-            tp.proxy_client.send_message(request.into()).await.unwrap();
+            tp.proxy_client.send_message(request).await.unwrap();
         let forwarded_seq = tp.expect_backend_request().await.seq;
 
         tp.mock_backend
@@ -918,7 +901,7 @@ mod tests {
             ..
         } = tp
             .proxy_client
-            .send_message(secondary_request.into())
+            .send_message(secondary_request)
             .await
             .unwrap();
         let secondary_seq = tp.expect_backend_request().await.seq;
@@ -1196,7 +1179,7 @@ mod tests {
 
         // Secondary client sends a Threads request through the ProxyClient
         let req = Request::new(RequestCommand::Threads);
-        let listener_payload = tp.proxy_client.send_message(req.into()).await.unwrap();
+        let listener_payload = tp.proxy_client.send_message(req).await.unwrap();
 
         // Mock backend receives the forwarded request
         let forwarded_seq = tp.expect_backend_request().await.seq;
@@ -1252,7 +1235,7 @@ mod tests {
         let mut tp = TestProxy::new();
         let listener_payload = tp
             .proxy_client
-            .send_message(make_evaluate_request(0).into())
+            .send_message(make_evaluate_request(0))
             .await
             .unwrap();
         let forwarded_seq = tp.expect_backend_request().await.seq;
@@ -1440,7 +1423,7 @@ mod tests {
 
         // Secondary client sends a request to subscribe to the broadcast
         let req = Request::new(RequestCommand::Threads);
-        let listener_payload = tp.proxy_client.send_message(req.into()).await.unwrap();
+        let listener_payload = tp.proxy_client.send_message(req).await.unwrap();
         let mut messages = listener_payload.messages;
 
         // Drain the forwarded request from the mock backend

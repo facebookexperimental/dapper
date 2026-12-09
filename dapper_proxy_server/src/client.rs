@@ -82,7 +82,7 @@ impl EventChannel {
 
 pub struct ProxyRequest {
     pub(crate) client_id: ClientId,
-    pub(crate) message: dap::Message,
+    pub(crate) request: dap::Request,
     pub(crate) result: oneshot::Sender<ListenerPayload>,
 }
 
@@ -185,12 +185,12 @@ impl ProxyClient {
 }
 
 impl ProxyClient {
-    pub async fn send_message(&self, message: dap::Message) -> anyhow::Result<ListenerPayload> {
+    pub async fn send_message(&self, request: dap::Request) -> anyhow::Result<ListenerPayload> {
         let (result, result_receiver) = oneshot::channel();
         self.to_server
             .send(ProxyRequest {
                 client_id: self.id.clone(),
-                message,
+                request,
                 result,
             })
             .context("Failed to send message from client to the server")?;
@@ -202,10 +202,10 @@ impl ProxyClient {
 
     pub async fn send_message_with_timeout(
         &self,
-        message: dap::Message,
+        request: dap::Request,
         timeout: std::time::Duration,
     ) -> anyhow::Result<ListenerPayload> {
-        match tokio::time::timeout(timeout, self.send_message(message)).await {
+        match tokio::time::timeout(timeout, self.send_message(request)).await {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!(
                 "send_message timed out after {:?}",
@@ -242,7 +242,7 @@ impl ProxyClient {
         let is_cancel = matches!(request.command, RequestCommand::Cancel(_));
         let sent_seq = std::sync::OnceLock::new();
         let exchange = async {
-            let ListenerPayload { seq, mut messages } = self.send_message(request.into()).await?;
+            let ListenerPayload { seq, mut messages } = self.send_message(request).await?;
             let _ = sent_seq.set(seq);
             let response = helpers::wait_for_response(seq, &mut messages).await?;
             response.check_success()?;
@@ -291,7 +291,7 @@ impl ProxyClient {
             ..Default::default()
         })));
         match self
-            .send_message_with_timeout(cancel.into(), CANCEL_SEND_TIMEOUT)
+            .send_message_with_timeout(cancel, CANCEL_SEND_TIMEOUT)
             .await
         {
             Ok(_) => TimeoutCancel::Sent,
@@ -1224,13 +1224,10 @@ mod tests {
         resolved_column: Option<i64>,
     ) -> Vec<SourceBreakpoint> {
         let ProxyRequest {
-            message, result, ..
+            request, result, ..
         } = request;
-        let dap::Message::Request(dap_request) = message else {
-            panic!("expected a debugger request");
-        };
-        let request_seq = dap_request.seq;
-        let RequestCommand::SetBreakpoints(arguments) = dap_request.command else {
+        let request_seq = request.seq;
+        let RequestCommand::SetBreakpoints(arguments) = request.command else {
             panic!("expected a setBreakpoints request");
         };
         let specs = arguments.breakpoints.unwrap_or_default();
@@ -1646,9 +1643,7 @@ mod tests {
                 let (msg_tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
                 let messages = msg_tx.subscribe();
 
-                let dap::Message::Request(dap_req) = &req.message else {
-                    panic!("expected a debugger request");
-                };
+                let dap_req = &req.request;
                 let response = dap::Response {
                     seq: Seq(2),
                     request_seq: dap_req.seq,
@@ -1678,9 +1673,7 @@ mod tests {
             let mut senders = Vec::new();
             let mut next_seq = 100;
             while let Some(req) = rx.recv().await {
-                let dap::Message::Request(mut dap_req) = req.message else {
-                    panic!("expected a debugger request");
-                };
+                let mut dap_req = req.request;
                 dap_req.seq = Seq(next_seq);
                 next_seq += 1;
                 recorder
@@ -1846,14 +1839,11 @@ mod tests {
             let mut senders = Vec::new();
             let mut held_cancels = Vec::new();
             while let Some(req) = rx.recv().await {
-                let dap::Message::Request(dap_req) = &req.message else {
-                    panic!("expected a debugger request");
-                };
-                if matches!(dap_req.command, RequestCommand::Cancel(_)) {
+                if matches!(req.request.command, RequestCommand::Cancel(_)) {
                     held_cancels.push(req);
                     continue;
                 }
-                let seq = dap_req.seq;
+                let seq = req.request.seq;
                 let (msg_tx, messages) = broadcast::channel::<Arc<dap::Message>>(16);
                 senders.push(msg_tx);
                 let _ = req.result.send(ListenerPayload { seq, messages });
@@ -1978,9 +1968,7 @@ mod tests {
         tokio::spawn(async move {
             let mut commands = Vec::new();
             while let Some(req) = rx.recv().await {
-                let dap::Message::Request(dap_req) = &req.message else {
-                    panic!("expected a debugger request");
-                };
+                let dap_req = &req.request;
                 let body = match &dap_req.command {
                     RequestCommand::Threads => ResponseBody::Threads(ThreadsResponseBody {
                         threads: vec![Thread {

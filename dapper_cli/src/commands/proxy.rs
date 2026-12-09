@@ -501,7 +501,7 @@ impl Proxy {
             DisconnectArguments::default(),
         )));
         if let Err(e) = proxy_client
-            .send_message_with_timeout(request.into(), Self::SHUTDOWN_TIMEOUT)
+            .send_message_with_timeout(request, Self::SHUTDOWN_TIMEOUT)
             .await
         {
             tracing::warn!("DAP disconnect request failed during shutdown: {}", e);

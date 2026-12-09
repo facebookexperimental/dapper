@@ -85,7 +85,7 @@ impl DapperControlPlane for DapperControlPlaneServiceImpl {
         let timeout = self.proxy_client.config().stop.timeout();
         if let Err(e) = self
             .proxy_client
-            .send_message_with_timeout(request.into(), timeout)
+            .send_message_with_timeout(request, timeout)
             .await
         {
             tracing::warn!("DAP stop request failed during control-plane stop: {e:#}");

@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::process::ExitStatus;
 use std::process::Stdio;
+use std::time::Duration;
 
 use dapper_access::OverrideToken;
 use tokio::io::AsyncBufReadExt;
@@ -17,9 +18,54 @@ use tokio::task::JoinHandle;
 
 use crate::transport::DuplexChannel;
 
+/// Owns the task waiting on a spawned adapter child process and aborts it on
+/// drop so the `kill_on_drop` child is never orphaned when the proxy tears down.
+pub(crate) struct AdapterHandle {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AdapterHandle {
+    pub(crate) fn new(handle: JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) async fn wait_or_kill(
+        mut self,
+        timeout: Duration,
+    ) -> Result<(), tokio::task::JoinError> {
+        let Some(handle) = self.handle.as_mut() else {
+            return Ok(());
+        };
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(result) => {
+                self.handle = None;
+                result
+            }
+            Err(_) => {
+                tracing::warn!("Backend adapter did not exit within {timeout:?}; killing it");
+                if let Some(handle) = self.handle.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for AdapterHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub struct Backend {
     pub(crate) duplex: DuplexChannel,
-    pub(crate) handle: Option<JoinHandle<()>>,
+    pub(crate) handle: Option<AdapterHandle>,
     pub(crate) process_id: Option<u32>,
     pub(crate) exit_status: Option<oneshot::Receiver<ExitStatus>>,
     pub(crate) adapter: Option<String>,
@@ -133,7 +179,7 @@ impl Backend {
 
         Ok(Self {
             duplex,
-            handle: Some(handle),
+            handle: Some(AdapterHandle::new(handle)),
             process_id,
             exit_status: Some(exit_status_rx),
             adapter: Path::new(program)
@@ -162,7 +208,8 @@ fn adapter_command(program: &str, args: &[String], new_session: bool) -> Command
     cmd.args(args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     // The debuggee inherits the adapter's environment, where a caller allowed
     // to read the program's values could find the session's override token.
     cmd.env_remove(OverrideToken::ENV_VAR);
@@ -211,6 +258,61 @@ mod tests {
         .unwrap();
 
         assert_eq!(lines, ["bad \u{fffd} byte", "next"]);
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_process_exits(pid: u32, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // SAFETY: kill(pid, 0) only probes process existence without delivering a signal.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_backend_kills_spawned_adapter_process() {
+        let backend =
+            Backend::from_process("sh", &["-c".to_owned(), "exec sleep 60".to_owned()], false)
+                .await
+                .unwrap();
+        let pid = backend.process_id().expect("spawned adapter has a pid");
+        // SAFETY: kill(pid, 0) only probes process existence without delivering a signal.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+
+        drop(backend);
+
+        assert!(
+            wait_until_process_exits(pid, Duration::from_secs(5)).await,
+            "dropping Backend must kill the spawned adapter process (pid {pid})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_or_kill_kills_stubborn_adapter_after_timeout() {
+        let mut backend =
+            Backend::from_process("sh", &["-c".to_owned(), "exec sleep 60".to_owned()], false)
+                .await
+                .unwrap();
+        let pid = backend.process_id().expect("spawned adapter has a pid");
+        let handle = backend.handle.take().expect("spawned adapter has a handle");
+
+        handle
+            .wait_or_kill(Duration::from_millis(50))
+            .await
+            .expect("wait_or_kill should not panic");
+
+        assert!(
+            wait_until_process_exits(pid, Duration::from_secs(5)).await,
+            "wait_or_kill must kill an adapter that outlives the grace period (pid {pid})"
+        );
     }
 
     #[test]

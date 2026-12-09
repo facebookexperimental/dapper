@@ -41,6 +41,10 @@ use crate::transport::DuplexChannel;
 use crate::transport::ReadChannel;
 use crate::transport::WriteChannel;
 
+/// How long `ProxyServer::run` waits for a spawned adapter process to exit
+/// after closing its stdin before killing it.
+const ADAPTER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 type DAPClient = DuplexChannel;
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
@@ -406,7 +410,7 @@ impl ProxyServer {
         tasks.shutdown().await;
 
         if let Some(handle) = self.backend.handle {
-            handle.await?;
+            handle.wait_or_kill(ADAPTER_EXIT_TIMEOUT).await?;
         }
 
         pipeline_result
@@ -1925,6 +1929,56 @@ mod tests {
         let err = ProxyServer::handle_task_completion("panicked", panicked)
             .expect_err("task panic must propagate");
         assert!(err.to_string().contains("panicked"), "got {err:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_run_bounds_wait_when_backend_handle_hangs() {
+        let (backend_server_side, _mock_backend) = DuplexChannel::in_memory(4096);
+        let (main_client_server_side, main_client) = DuplexChannel::in_memory(4096);
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let flag = DropFlag(Arc::clone(&dropped));
+        let stubborn = tokio::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+
+        let backend = Backend {
+            duplex: backend_server_side,
+            handle: Some(crate::backend::AdapterHandle::new(stubborn)),
+            process_id: None,
+            exit_status: None,
+            adapter: None,
+        };
+        let proxy_server = ProxyServer::new(
+            backend,
+            DapperConfig::default(),
+            None,
+            SessionId::from("stubborn-adapter-test"),
+            None,
+        );
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(proxy_server.run(main_client_server_side));
+
+        drop(main_client);
+
+        handle
+            .await
+            .expect("proxy task should not panic")
+            .expect("proxy should finish cleanly after killing the stubborn adapter");
+        assert!(
+            start.elapsed() >= ADAPTER_EXIT_TIMEOUT,
+            "proxy should wait for the grace period before killing"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "the stubborn adapter wait task must be aborted on timeout"
+        );
     }
 
     #[tokio::test]

@@ -76,22 +76,59 @@ impl DapperControlPlane for DapperControlPlaneServiceImpl {
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
-        // Tear down child sessions first (children-before-parent) so an MCP/CLI
-        // `stop` of the parent doesn't orphan them.
-        if let Some(teardown) = &self.child_teardown {
-            teardown().await;
-        }
-        let request = dap::Request::new(self.proxy_client.debug_session_tracker().stop_request());
-        let timeout = self.proxy_client.config().stop.timeout();
-        if let Err(e) = self
-            .proxy_client
-            .send_message_with_timeout(request, timeout)
-            .await
-        {
-            tracing::warn!("DAP stop request failed during control-plane stop: {e:#}");
-        }
+        let child_teardown = self.child_teardown.clone();
+        let proxy_client = self.proxy_client.clone();
+        let proxy_server_abort = self.proxy_server_abort.clone();
 
-        self.proxy_server_abort.abort();
+        // Run teardown on a detached task so a client disconnect or RPC timeout
+        // cannot cancel child teardown, the DAP stop exchange, or proxy abort
+        // mid-flight.
+        let teardown_task = tokio::spawn(async move {
+            // Tear down child sessions first (children-before-parent) so an MCP/CLI
+            // `stop` of the parent doesn't orphan them.
+            if let Some(teardown) = child_teardown {
+                teardown().await;
+            }
+            let request = dap::Request::new(proxy_client.debug_session_tracker().stop_request());
+            let timeout = proxy_client.config().stop.timeout();
+            let deadline = tokio::time::Instant::now() + timeout;
+            match proxy_client
+                .send_message_with_timeout(request, timeout)
+                .await
+            {
+                Ok(reply) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(remaining, reply.response).await {
+                        Ok(Ok(response)) if !response.success => {
+                            tracing::warn!(
+                                "DAP stop request rejected during control-plane stop: {}",
+                                response.error_message()
+                            );
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => {
+                            tracing::debug!(
+                                "Proxy closed before answering DAP stop request during control-plane stop"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "Timed out waiting for DAP stop response after {timeout:?}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("DAP stop request failed during control-plane stop: {e:#}");
+                }
+            }
+
+            proxy_server_abort.abort();
+        });
+
+        teardown_task
+            .await
+            .map_err(|e| anyhow::anyhow!("Control-plane stop task failed: {e}"))?;
         Ok(())
     }
 
@@ -272,4 +309,211 @@ pub async fn start_control_plane(params: ControlPlaneParams) -> anyhow::Result<C
     send_dapper_event(proxy_client, &result, session_id);
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use dapper_config::DapperConfig;
+    use dapper_dap_protocol::data_types::Seq;
+    use dapper_dap_protocol::protocol::Message;
+    use dapper_dap_protocol::protocol::Response;
+    use dapper_dap_protocol::responses::ResponseBody;
+    use dapper_proxy_server::Backend;
+    use dapper_proxy_server::ClientId;
+    use dapper_proxy_server::DuplexChannel;
+    use dapper_proxy_server::ProxyServer;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    struct StopTestHarness {
+        service: Arc<DapperControlPlaneServiceImpl>,
+        adapter: DuplexChannel,
+        _main_client: DuplexChannel,
+        proxy_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    async fn setup_stop_harness(
+        config: DapperConfig,
+        child_teardown: Option<ChildTeardownHook>,
+    ) -> StopTestHarness {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            DuplexChannel::from_streams(Box::new(write), Box::new(read))
+        });
+
+        let backend = Backend::from_tcp("127.0.0.1", port).await.unwrap();
+        let adapter = accept.await.unwrap();
+        let proxy = ProxyServer::new(backend, config, None, SessionId::from("stop-test"), None);
+        let proxy_client = proxy.create_client(ClientId::new("control-plane"));
+        let (main_server_side, main_client) = DuplexChannel::in_memory(4096);
+        let proxy_handle = tokio::spawn(proxy.run(main_server_side));
+        let service = Arc::new(DapperControlPlaneServiceImpl {
+            proxy_server_abort: proxy_handle.abort_handle(),
+            proxy_client,
+            child_teardown,
+        });
+
+        StopTestHarness {
+            service,
+            adapter,
+            _main_client: main_client,
+            proxy_handle,
+        }
+    }
+
+    fn disconnect_response(request_seq: Seq) -> Message {
+        Response {
+            seq: Seq(1),
+            request_seq,
+            success: true,
+            message: None,
+            body: ResponseBody::Disconnect,
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_adapters_disconnect_reply_before_aborting_proxy() {
+        let mut harness = setup_stop_harness(DapperConfig::default(), None).await;
+        let service = Arc::clone(&harness.service);
+        let stop_handle = tokio::spawn(async move { service.stop().await });
+
+        let Message::Request(req) = harness.adapter.recv().await.unwrap().unwrap() else {
+            panic!("expected disconnect request");
+        };
+        assert!(matches!(req.command, RequestCommand::Disconnect(_)));
+
+        // Proxy must stay alive while the adapter has not yet answered disconnect.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !harness.proxy_handle.is_finished(),
+            "stop must wait for the adapter's disconnect reply before aborting the proxy"
+        );
+        assert!(
+            !stop_handle.is_finished(),
+            "stop must not return before the adapter answers disconnect"
+        );
+
+        harness
+            .adapter
+            .send(disconnect_response(req.seq))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), stop_handle)
+            .await
+            .expect("stop should finish after disconnect reply")
+            .unwrap()
+            .expect("stop should return Ok");
+        let join_err = tokio::time::timeout(Duration::from_secs(5), harness.proxy_handle)
+            .await
+            .expect("proxy handle should finish after stop aborts it")
+            .expect_err("stop ends the proxy by aborting its task");
+        assert!(join_err.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stop_completes_teardown_even_when_caller_future_is_cancelled() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let release_child = Arc::new(Notify::new());
+        let child_finished = Arc::new(AtomicBool::new(false));
+
+        let hook: ChildTeardownHook = {
+            let release_child = Arc::clone(&release_child);
+            let child_finished = Arc::clone(&child_finished);
+            Arc::new(move || {
+                let started_tx = Arc::clone(&started_tx);
+                let release_child = Arc::clone(&release_child);
+                let child_finished = Arc::clone(&child_finished);
+                Box::pin(async move {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    release_child.notified().await;
+                    child_finished.store(true, Ordering::Release);
+                })
+            })
+        };
+
+        let mut harness = setup_stop_harness(DapperConfig::default(), Some(hook)).await;
+
+        // Start `stop()`, wait until child teardown is in flight, then drop the
+        // caller's future as tonic does when a gRPC client disconnects.
+        {
+            let stop_fut = harness.service.stop();
+            tokio::pin!(stop_fut);
+            tokio::select! {
+                _ = &mut stop_fut => panic!("stop should still be blocked in child teardown"),
+                _ = started_rx => {}
+            }
+        }
+
+        // Unblock child teardown: the detached task must finish child teardown,
+        // send disconnect, wait for its reply, and abort the proxy.
+        release_child.notify_one();
+
+        let Message::Request(req) =
+            tokio::time::timeout(Duration::from_secs(5), harness.adapter.recv())
+                .await
+                .expect("detached stop task must still send disconnect")
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected disconnect request");
+        };
+        assert!(matches!(req.command, RequestCommand::Disconnect(_)));
+        assert!(
+            child_finished.load(Ordering::Acquire),
+            "child teardown must complete before disconnect is sent"
+        );
+
+        harness
+            .adapter
+            .send(disconnect_response(req.seq))
+            .await
+            .unwrap();
+
+        let join_err = tokio::time::timeout(Duration::from_secs(5), harness.proxy_handle)
+            .await
+            .expect("detached stop task must still abort the proxy")
+            .expect_err("stop ends the proxy by aborting its task");
+        assert!(join_err.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_proxy_when_adapter_does_not_answer_within_timeout() {
+        let mut config = DapperConfig::default();
+        config.stop.timeout_seconds = 1;
+        let mut harness = setup_stop_harness(config, None).await;
+        let service = Arc::clone(&harness.service);
+        let stop_handle = tokio::spawn(async move { service.stop().await });
+
+        let Message::Request(req) = harness.adapter.recv().await.unwrap().unwrap() else {
+            panic!("expected disconnect request");
+        };
+        assert!(matches!(req.command, RequestCommand::Disconnect(_)));
+
+        // Deliberately never reply; stop must still finish and abort the proxy.
+        tokio::time::timeout(Duration::from_secs(5), stop_handle)
+            .await
+            .expect("stop must bound its wait on an unresponsive adapter")
+            .unwrap()
+            .expect("stop should return Ok after timing out");
+        let join_err = tokio::time::timeout(Duration::from_secs(5), harness.proxy_handle)
+            .await
+            .expect("proxy handle should finish after stop timeout")
+            .expect_err("stop ends the proxy by aborting its task");
+        assert!(join_err.is_cancelled());
+    }
 }

@@ -653,6 +653,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "dapper_config",
  "dapper_control_api",
  "dapper_dap_protocol",
  "dapper_proxy_server",

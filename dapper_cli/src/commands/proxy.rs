@@ -510,14 +510,33 @@ impl Proxy {
         if let Some(teardown) = child_teardown {
             teardown().await;
         }
+        let deadline = tokio::time::Instant::now() + Self::SHUTDOWN_TIMEOUT;
         let request = Request::new(RequestCommand::Disconnect(Some(
             DisconnectArguments::default(),
         )));
-        if let Err(e) = proxy_client
+        match proxy_client
             .send_message_with_timeout(request, Self::SHUTDOWN_TIMEOUT)
             .await
         {
-            tracing::warn!("DAP disconnect request failed during shutdown: {}", e);
+            Ok(reply) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, reply.response).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => {
+                        tracing::debug!(
+                            "Proxy closed before answering DAP disconnect during shutdown"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "Timed out waiting for DAP disconnect response during shutdown"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("DAP disconnect request failed during shutdown: {}", e);
+            }
         }
         proxy_server_abort.abort();
     }

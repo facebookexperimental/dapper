@@ -481,9 +481,9 @@ where
                         error_message: String::new(),
                     })
                 }
-                // A refusal fails the call itself, so its classification
-                // reaches the client.
-                Err(e) if e.is::<NotPermitted>() => Err(e),
+                // Classified errors fail the call itself so their
+                // `dapper-error-kind` metadata reaches the client.
+                Err(e) if ErrorKind::of(&e).is_some() => Err(e),
                 Err(e) => Ok(RawDapResponse {
                     success: false,
                     response_json: String::new(),
@@ -1532,6 +1532,16 @@ mod tests {
         ) -> anyhow::Result<dapper_session::RawDapResult> {
             let body = match command {
                 RequestCommand::Pause(_) => dapper_dap_protocol::responses::ResponseBody::Pause,
+                RequestCommand::ReadMemory(args) if args.memory_reference == "0x0" => {
+                    return Err(DapRequestRejected {
+                        command: "readMemory".to_owned(),
+                        message: "cannot read null address".to_owned(),
+                    }
+                    .into());
+                }
+                RequestCommand::Unknown(u) if u.command == "unclassifiedError" => {
+                    anyhow::bail!("internal proxy failure");
+                }
                 RequestCommand::Threads => {
                     dapper_dap_protocol::responses::ResponseBody::Threads(ThreadsResponseBody {
                         threads: vec![Thread {
@@ -2502,6 +2512,48 @@ mod tests {
             "`stop` needs stop,",
         );
         assert!(!stop_was_called.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_raw_dap_request_reaches_the_client_as_rejected_by_debugger()
+    -> anyhow::Result<()> {
+        let (_server, client, _) = served_under(Policy::UNRESTRICTED).await?;
+
+        let err = client
+            .send_dap_request(
+                RequestCommand::from_raw(
+                    "readMemory",
+                    Some(serde_json::json!({"memoryReference": "0x0", "count": 4})),
+                ),
+                false,
+                60,
+            )
+            .await
+            .expect_err("a rejected readMemory request must fail");
+        assert!(
+            err.is::<RejectedByDebugger>(),
+            "DapRequestRejected must cross send_dap_request as RejectedByDebugger; got {err:?}"
+        );
+        assert!(!err.is::<DeniedByAccessPolicy>());
+        assert_eq!(
+            err.to_string(),
+            "readMemory request failed: cannot read null address"
+        );
+
+        let err = client
+            .send_dap_request(
+                RequestCommand::from_raw("unclassifiedError", None),
+                false,
+                60,
+            )
+            .await
+            .expect_err("an unclassified raw DAP error must still fail");
+        assert!(
+            !err.is::<RejectedByDebugger>() && !err.is::<DeniedByAccessPolicy>(),
+            "unclassified errors must stay unclassified; got {err:?}"
+        );
+        assert_eq!(err.to_string(), "internal proxy failure");
         Ok(())
     }
 

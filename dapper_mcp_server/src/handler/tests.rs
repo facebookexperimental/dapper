@@ -1111,6 +1111,46 @@ async fn a_control_plane_failure_is_not_flagged_as_rejected() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_raw_dap_and_memory_tools_record_rejected_by_debugger() {
+    let fake = FakeSession::start(FakeControlPlane {
+        dap_rejection: Some("unreadable address".to_owned()),
+        ..Default::default()
+    })
+    .await;
+
+    for (handler, tool, args) in [
+        (
+            fake.raw_handler(),
+            "debug_dap_request",
+            json!({"command": "readMemory", "arguments": {"memoryReference": "0x0", "count": 4}}),
+        ),
+        (
+            fake.handler(),
+            "debug_read_memory_command",
+            json!({"memory_reference": "0x0", "count": 4}),
+        ),
+        (
+            fake.handler(),
+            "debug_write_memory_command",
+            json!({"memory_reference": "0x0", "data": "DEADBEEF"}),
+        ),
+    ] {
+        let events = events_from_call(handler, tool, args).await;
+        let event = find_event(&events, "tool_call_error");
+        assert_eq!(
+            event_field(event, "rejected_by_debugger"),
+            Some("true"),
+            "{tool} must record rejected_by_debugger; got {event}"
+        );
+        assert_eq!(
+            event_field(event, "denied_by_access_policy"),
+            None,
+            "{tool} was rejected by the debugger, not the policy; got {event}"
+        );
+    }
+}
+
 /// The refusal crosses the real gRPC control plane, so this also covers its
 /// classification surviving the wire.
 #[tokio::test(flavor = "current_thread")]
@@ -1741,6 +1781,8 @@ struct FakeControlPlane {
     navigate_result: Option<NavigateResult>,
     /// What `send_dap_request` answers; unfaked when `None`.
     dap_result: Option<RawDapResult>,
+    /// The error text `send_dap_request` fails with as a rejected DAP request.
+    dap_rejection: Option<String>,
     /// The error text `eval_repl` fails with as a rejected `evaluate`
     /// request; unfaked when `None`.
     eval_rejection: Option<String>,
@@ -1893,10 +1935,17 @@ impl DapperControlPlane for FakeControlPlane {
 
     async fn send_dap_request(
         &self,
-        _: RequestCommand,
+        command: RequestCommand,
         _: bool,
         _: u64,
     ) -> anyhow::Result<RawDapResult> {
+        if let Some(message) = &self.dap_rejection {
+            return Err(DapRequestRejected {
+                command: command.command_name().to_owned(),
+                message: message.clone(),
+            }
+            .into());
+        }
         match &self.dap_result {
             Some(result) => Ok(result.clone()),
             None => unfaked(),

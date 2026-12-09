@@ -11,12 +11,18 @@ use std::time::Duration;
 use dapper_access::OverrideToken;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::transport::DuplexChannel;
+
+/// Maximum bytes buffered for a single adapter stderr line before flushing a chunk.
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// Buffer capacity retained between stderr lines so a long chunk does not stay pinned.
+const RETAINED_STDERR_LINE_CAPACITY: usize = 4 * 1024;
 
 /// Owns the task waiting on a spawned adapter child process and aborts it on
 /// drop so the `kill_on_drop` child is never orphaned when the proxy tears down.
@@ -195,9 +201,15 @@ async fn relay_lines(
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line).await? > 0 {
+    while (&mut reader)
+        .take(MAX_STDERR_LINE_BYTES as u64)
+        .read_until(b'\n', &mut line)
+        .await?
+        > 0
+    {
         on_line(String::from_utf8_lossy(&line).trim_end());
         line.clear();
+        line.shrink_to(RETAINED_STDERR_LINE_CAPACITY);
     }
     Ok(())
 }
@@ -258,6 +270,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(lines, ["bad \u{fffd} byte", "next"]);
+    }
+
+    #[tokio::test]
+    async fn relay_lines_caps_newline_free_stderr_chunks() {
+        let payload = vec![b'a'; MAX_STDERR_LINE_BYTES * 2 + 17];
+        let mut lengths = Vec::new();
+        relay_lines(payload.as_slice(), |line| lengths.push(line.len()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            lengths,
+            [MAX_STDERR_LINE_BYTES, MAX_STDERR_LINE_BYTES, 17],
+            "newline-free stderr must be split into bounded chunks"
+        );
     }
 
     #[cfg(unix)]

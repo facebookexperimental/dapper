@@ -499,12 +499,18 @@ impl SessionInitializer {
                 received => break received,
             }
         };
-        let msg = match received.context("Failed to receive message")? {
-            None => {
+        let msg = match received {
+            Ok(Some(msg)) => msg,
+            Ok(None) => {
                 self.channel_closed = true;
                 return Ok(None);
             }
-            Some(msg) => msg,
+            Err(e) => {
+                if matches!(e, ProtocolError::IoError(_)) {
+                    self.channel_closed = true;
+                }
+                return Err(e).context("Failed to receive message");
+            }
         };
 
         match &msg {
@@ -1293,8 +1299,8 @@ impl SessionInitializer {
                     return Ok(());
                 }
                 Err(e) => {
-                    warn!("Error receiving message: {}", e);
-                    return Ok(());
+                    error!("Error receiving message: {:#}", e);
+                    return Err(e);
                 }
             }
         }
@@ -1391,6 +1397,8 @@ mod tests {
     use dapper_session::config::DebugRequest;
     use dapper_session::config::SpawnConfig;
     use dapper_session::config::StdioSpawnConfig;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -1624,6 +1632,64 @@ mod tests {
         assert!(
             message.contains("initialize"),
             "the failure should name the failed step, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_receive_loop_propagates_protocol_error() {
+        let (client_side, mut peer) = tokio::io::duplex(1024);
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let mut client = DuplexChannel::from_streams(Box::new(client_write), Box::new(client_read));
+        let peer_handle = tokio::spawn(async move {
+            peer.write_all(b"Not-A-Header\r\n\r\n").await.unwrap();
+        });
+
+        let mut initializer =
+            SessionInitializer::new(launch_config(vec![], false), untracked_disconnect());
+        let err = initializer
+            .receive_messages_until_closed(&mut client)
+            .await
+            .expect_err("a protocol error in the post-handshake loop must fail the session");
+        peer_handle.await.expect("peer panicked");
+        assert!(
+            format!("{err:#}").contains("Invalid DAP message header"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_adapter_exit_is_reported_when_adapter_crashes_mid_frame() {
+        let events = SharedBuf::default();
+        let (client_side, mut peer) = tokio::io::duplex(1024);
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let client = DuplexChannel::from_streams(Box::new(client_write), Box::new(client_read));
+        let (exit_status_tx, adapter_exit) = oneshot::channel();
+        let backend_handle = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = peer.read(&mut buf).await;
+            peer.write_all(b"Content-Length: 100\r\n\r\n{\"type\":")
+                .await
+                .unwrap();
+            drop(peer);
+            let _ = exit_status_tx.send(ExitStatus::from_raw(libc::SIGSEGV));
+        });
+
+        SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
+            .with_event_writer(EventWriter::Writer(Box::new(events.clone())))
+            .with_adapter_exit(adapter_exit)
+            .run(client)
+            .await
+            .expect_err("a truncated frame must fail init");
+
+        backend_handle.await.expect("backend panicked");
+        let events = json_lines(&events);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["stage"] == "ADAPTER_EXITED"
+                    && event["signal"] == libc::SIGSEGV),
+            "expected ADAPTER_EXITED after mid-frame crash, got {events:?}"
         );
     }
 

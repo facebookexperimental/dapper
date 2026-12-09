@@ -400,23 +400,9 @@ impl Proxy {
         let (needs_shutdown, exit_code) = tokio::select! {
             // No shutdown: the proxy server task has already torn itself down.
             result = proxy_server_handle => {
-                // Only the control-plane `stop` cancels this task while the select runs.
-                let stopped = matches!(&result, Err(e) if e.is_cancelled());
-                log_proxy_server_exit(result);
-                let exit_code = match initializer_handle.take() {
-                    // Bounded: SIGTERM goes unhandled here, and the initializer can block
-                    // on a child-session spawn or a full events pipe.
-                    Some(handle) if !stopped => {
-                        match tokio::time::timeout(Self::SHUTDOWN_TIMEOUT, handle).await {
-                            Ok(result) => initializer_exit_code(result),
-                            Err(_) => {
-                                tracing::warn!("Headless initializer still running after the proxy server stopped");
-                                0
-                            }
-                        }
-                    }
-                    _ => 0,
-                };
+                let exit_code =
+                    proxy_exit_code(result, initializer_handle.take(), Self::SHUTDOWN_TIMEOUT)
+                        .await;
                 (false, exit_code)
             }
             result = async {
@@ -546,13 +532,58 @@ fn initializer_exit_code(result: Result<anyhow::Result<()>, JoinError>) -> i32 {
     }
 }
 
-fn log_proxy_server_exit(result: Result<anyhow::Result<()>, JoinError>) {
+async fn proxy_exit_code(
+    proxy_result: Result<anyhow::Result<()>, JoinError>,
+    initializer_handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    shutdown_timeout: Duration,
+) -> i32 {
+    // Only the control-plane `stop` cancels this task while the select runs.
+    let stopped = matches!(&proxy_result, Err(e) if e.is_cancelled());
+    let proxy_code = log_proxy_server_exit(proxy_result);
+    let init_code = match initializer_handle {
+        // Bounded: SIGTERM goes unhandled here, and the initializer can block
+        // on a child-session spawn or a full events pipe.
+        Some(handle) if !stopped => {
+            let abort = handle.abort_handle();
+            match tokio::time::timeout(shutdown_timeout, handle).await {
+                Ok(result) => initializer_exit_code(result),
+                Err(_) => {
+                    abort.abort();
+                    tracing::warn!(
+                        "Headless initializer still running after the proxy server stopped"
+                    );
+                    1
+                }
+            }
+        }
+        _ => 0,
+    };
+    if proxy_code != 0 {
+        proxy_code
+    } else {
+        init_code
+    }
+}
+
+fn log_proxy_server_exit(result: Result<anyhow::Result<()>, JoinError>) -> i32 {
     match result {
-        Ok(Ok(())) => tracing::info!("Proxy server completed successfully"),
-        Ok(Err(e)) => tracing::error!("Proxy server error: {e:#}"),
+        Ok(Ok(())) => {
+            tracing::info!("Proxy server completed successfully");
+            0
+        }
+        Ok(Err(e)) => {
+            tracing::error!("Proxy server error: {e:#}");
+            1
+        }
         // A control-plane `stop` ends the proxy by aborting its task.
-        Err(e) if e.is_cancelled() => tracing::info!("Proxy server stopped"),
-        Err(e) => tracing::error!("Proxy server task panicked: {e}"),
+        Err(e) if e.is_cancelled() => {
+            tracing::info!("Proxy server stopped");
+            0
+        }
+        Err(e) => {
+            tracing::error!("Proxy server task panicked: {e}");
+            1
+        }
     }
 }
 
@@ -1236,5 +1267,57 @@ mod tests {
             ]),
             "the error log must keep the cause chain"
         );
+    }
+
+    #[tokio::test]
+    async fn log_proxy_server_exit_returns_non_zero_on_error_and_panic() {
+        assert_eq!(log_proxy_server_exit(Ok(Ok(()))), 0);
+        assert_eq!(
+            log_proxy_server_exit(Ok(Err(anyhow::anyhow!("pipeline error")))),
+            1
+        );
+
+        let cancelled = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        cancelled.abort();
+        assert_eq!(log_proxy_server_exit(cancelled.await), 0);
+
+        let panicked = tokio::spawn(async {
+            panic!("proxy bug");
+        })
+        .await;
+        assert_eq!(log_proxy_server_exit(panicked.map(Ok)), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_exit_code_combines_failures_and_fails_on_initializer_timeout() {
+        let ok_init = tokio::spawn(async { Ok(()) });
+        assert_eq!(
+            proxy_exit_code(
+                Ok(Err(anyhow::anyhow!("backend failed"))),
+                Some(ok_init),
+                Duration::from_secs(5),
+            )
+            .await,
+            1,
+            "a proxy error must stay non-zero even when the initializer finishes cleanly"
+        );
+
+        let stuck_init = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        assert_eq!(
+            proxy_exit_code(Ok(Ok(())), Some(stuck_init), Duration::from_secs(5)).await,
+            1,
+            "an initializer that outlives the shutdown timeout must exit non-zero"
+        );
+
+        let cancelled = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        cancelled.abort();
+        let pending_init = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        let pending_abort = pending_init.abort_handle();
+        assert_eq!(
+            proxy_exit_code(cancelled.await, Some(pending_init), Duration::from_secs(5)).await,
+            0,
+            "control-plane stop cancellation must exit 0 without waiting for the initializer"
+        );
+        pending_abort.abort();
     }
 }

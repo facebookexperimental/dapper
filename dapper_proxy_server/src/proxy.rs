@@ -340,11 +340,11 @@ impl ProxyServer {
         });
         tasks.spawn(async move { ("Client requests", client_requests_task.await) });
 
-        match tasks.join_next().await {
+        let pipeline_result = match tasks.join_next().await {
             Some(Ok((task_name, result))) => Self::handle_task_completion(task_name, Ok(result)),
             Some(Err(e)) => Self::handle_task_completion("Proxy pipeline", Err(e)),
-            None => {}
-        }
+            None => Ok(()),
+        };
 
         // Abort the remaining tasks and wait for them to finish so the
         // shared backend writer is dropped before waiting on the adapter.
@@ -354,7 +354,7 @@ impl ProxyServer {
             handle.await?;
         }
 
-        Ok(())
+        pipeline_result
     }
 
     async fn handle_client_requests(
@@ -569,31 +569,32 @@ impl ProxyServer {
         Ok(())
     }
 
-    /// Handles task completion, logging only actual errors while treating graceful shutdowns as info
+    /// Logs task completion and propagates errors and panics while treating
+    /// graceful closes and shutdown cancellations as `Ok(())`.
     fn handle_task_completion(
         task_name: &str,
         result: Result<anyhow::Result<()>, tokio::task::JoinError>,
-    ) {
+    ) -> anyhow::Result<()> {
         match result {
             Ok(Ok(())) => {
-                // Task completed successfully (connection closed gracefully)
                 tracing::info!("{} task completed (connection closed)", task_name);
+                Ok(())
             }
             Ok(Err(e)) => {
-                // Task returned an error
                 tracing::error!("{} task failed with error: {:#}", task_name, e);
+                Err(e.context(format!("{task_name} task failed")))
             }
             Err(e) if e.is_cancelled() => {
-                // Task was cancelled (normal during shutdown)
                 tracing::debug!("{} task was cancelled", task_name);
+                Ok(())
             }
             Err(e) if e.is_panic() => {
-                // Task panicked - this is a serious error
                 tracing::error!("{} task panicked: {:#}", task_name, e);
+                Err(anyhow::anyhow!("{task_name} task panicked: {e:#}"))
             }
             Err(e) => {
-                // Other error
                 tracing::error!("{} task error: {:#}", task_name, e);
+                Err(anyhow::anyhow!("{task_name} task error: {e:#}"))
             }
         }
     }
@@ -1817,6 +1818,52 @@ mod tests {
         join_result
             .expect("Proxy task should not panic")
             .expect("Proxy should shut down cleanly");
+    }
+
+    #[tokio::test]
+    async fn malformed_backend_message_fails_proxy_server_run() {
+        let (proxy_side, mut adapter) = tokio::io::duplex(1024);
+        let (proxy_read, proxy_write) = tokio::io::split(proxy_side);
+        let (_main_client, _proxy_client, handle) = spawn_proxy(DuplexChannel::from_streams(
+            Box::new(proxy_write),
+            Box::new(proxy_read),
+        ));
+
+        adapter.write_all(b"Not-A-Header\r\n\r\n").await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("proxy should exit promptly on a protocol error")
+            .expect("proxy task should not panic")
+            .expect_err("a backend protocol error must fail ProxyServer::run");
+        assert!(
+            err.to_string()
+                .contains("Backend to main client and listeners task failed"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_task_completion_propagates_errors_and_panics() {
+        ProxyServer::handle_task_completion("ok", Ok(Ok(()))).expect("clean completion is Ok");
+
+        let err = ProxyServer::handle_task_completion("failing", Ok(Err(anyhow::anyhow!("boom"))))
+            .expect_err("task error must propagate");
+        assert!(format!("{err:#}").contains("boom"), "got {err:#}");
+
+        let cancelled = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        cancelled.abort();
+        ProxyServer::handle_task_completion("cancelled", cancelled.await)
+            .expect("cancellation is Ok");
+
+        let panicked = tokio::spawn(async {
+            panic!("pipeline bug");
+        })
+        .await
+        .map(Ok);
+        let err = ProxyServer::handle_task_completion("panicked", panicked)
+            .expect_err("task panic must propagate");
+        assert!(err.to_string().contains("panicked"), "got {err:#}");
     }
 
     #[tokio::test]

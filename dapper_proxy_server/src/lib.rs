@@ -17,6 +17,7 @@ pub(crate) mod transport;
 
 pub use backend::Backend;
 pub use client::ClientId;
+pub use client::PendingReply;
 pub use client::ProxyClient;
 pub use dapper_event::ControlPlaneStatus;
 pub use dapper_event::DapperEvent;

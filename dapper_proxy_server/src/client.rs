@@ -46,7 +46,6 @@ use dapper_session::RawDapResult;
 use dapper_session::SetExceptionBreakpointsResult;
 use dapper_session::WaitedEvent;
 use tokio::sync::Mutex;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -83,7 +82,7 @@ impl EventChannel {
 pub struct ProxyRequest {
     pub(crate) client_id: ClientId,
     pub(crate) request: dap::Request,
-    pub(crate) result: oneshot::Sender<ListenerPayload>,
+    pub(crate) result: oneshot::Sender<PendingReply>,
 }
 
 /// How long a timed-out request waits for the proxy to take its `cancel`. The
@@ -185,7 +184,7 @@ impl ProxyClient {
 }
 
 impl ProxyClient {
-    pub async fn send_message(&self, request: dap::Request) -> anyhow::Result<ListenerPayload> {
+    pub async fn send_message(&self, request: dap::Request) -> anyhow::Result<PendingReply> {
         let (result, result_receiver) = oneshot::channel();
         self.to_server
             .send(ProxyRequest {
@@ -204,7 +203,7 @@ impl ProxyClient {
         &self,
         request: dap::Request,
         timeout: std::time::Duration,
-    ) -> anyhow::Result<ListenerPayload> {
+    ) -> anyhow::Result<PendingReply> {
         match tokio::time::timeout(timeout, self.send_message(request)).await {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!(
@@ -216,14 +215,14 @@ impl ProxyClient {
 
     /// Send `request`, wait for its response, and verify success — the
     /// round trip every command shares. Returns the response together with
-    /// the listener stream for callers that keep waiting for events after
-    /// the response (e.g. navigate).
+    /// the request's stop event for callers that keep waiting for the
+    /// debuggee to stop after the response (e.g. navigate).
     ///
     /// Bounded by the `[request]` config timeout for the request's command.
     async fn round_trip(
         &self,
         request: dap::Request,
-    ) -> anyhow::Result<(dap::Response, broadcast::Receiver<Arc<dap::Message>>)> {
+    ) -> anyhow::Result<(dap::Response, oneshot::Receiver<dap::Event>)> {
         let timeout = match request.command {
             RequestCommand::Evaluate(_) => self.config.request.evaluate_timeout(),
             _ => self.config.request.timeout(),
@@ -237,22 +236,22 @@ impl ProxyClient {
         &self,
         request: dap::Request,
         timeout: Option<std::time::Duration>,
-    ) -> anyhow::Result<(dap::Response, broadcast::Receiver<Arc<dap::Message>>)> {
+    ) -> anyhow::Result<(dap::Response, oneshot::Receiver<dap::Event>)> {
         let command = request.command_name().to_owned();
         let is_cancel = matches!(request.command, RequestCommand::Cancel(_));
         let sent_seq = std::sync::OnceLock::new();
         let exchange = async {
-            let ListenerPayload {
+            let PendingReply {
                 seq,
                 response,
-                messages,
+                stop,
             } = self.send_message(request).await?;
             let _ = sent_seq.set(seq);
             let response = response
                 .await
                 .context("Failed to receive a response from the server")?;
             response.check_success()?;
-            Ok((response, messages))
+            Ok((response, stop))
         };
 
         let Some(timeout) = timeout else {
@@ -567,7 +566,7 @@ impl ProxyClient {
             navigation_type.to_request_command(thread_id, effective_single_thread),
         );
 
-        let (_, mut messages) = self.round_trip(request).await?;
+        let (_, stop) = self.round_trip(request).await?;
 
         let (timeout, timeout_seconds) = match navigation_type {
             NavigationType::Pause => (
@@ -595,18 +594,7 @@ impl ProxyClient {
             }
         };
 
-        let result = match helpers::wait_for_events_timeout(
-            |e| {
-                matches!(
-                    e,
-                    EventKind::Stopped(_) | EventKind::Exited(_) | EventKind::Terminated(_)
-                )
-            },
-            &mut messages,
-            timeout,
-        )
-        .await?
-        {
+        let result = match helpers::wait_for_stop(stop, timeout).await? {
             Some(event) => match event.event {
                 EventKind::Stopped(stopped) => NavigateResult::Stopped(stopped),
                 EventKind::Exited(exited) => NavigateResult::Exited(exited),
@@ -857,22 +845,11 @@ impl ProxyClient {
 
         let request = dap::Request::new(command);
 
-        let (response, mut messages) = self.round_trip_within(request, Some(timeout)).await?;
+        let (response, stop) = self.round_trip_within(request, Some(timeout)).await?;
         let body = response.body;
 
         if wait_for_event {
-            let event = match helpers::wait_for_events_timeout(
-                |e| {
-                    matches!(
-                        e,
-                        EventKind::Stopped(_) | EventKind::Exited(_) | EventKind::Terminated(_)
-                    )
-                },
-                &mut messages,
-                Some(timeout),
-            )
-            .await?
-            {
+            let event = match helpers::wait_for_stop(stop, Some(timeout)).await? {
                 Some(event) => Some(WaitedEvent::Received(event.event)),
                 None => Some(WaitedEvent::TimedOut {
                     timeout_seconds: timeout.as_secs(),
@@ -977,43 +954,19 @@ pub(crate) mod helpers {
         (show, total > show)
     }
 
-    /// Wait for specific DAP events with an optional timeout
-    ///
-    /// If timeout is None, waits indefinitely. If timeout is Some(duration), waits up to that
-    /// duration and returns `Ok(None)` once it elapses.
-    pub async fn wait_for_events_timeout(
-        matches: impl Fn(&EventKind) -> bool,
-        messages: &mut broadcast::Receiver<Arc<dap::Message>>,
+    /// Waits for the stop event of a [`PendingReply`]. With a timeout, returns
+    /// `Ok(None)` once it elapses.
+    pub(crate) async fn wait_for_stop(
+        stop: oneshot::Receiver<dap::Event>,
         timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<Option<dap::Event>> {
-        let wait_future = async {
-            loop {
-                match messages.recv().await {
-                    Ok(message) => {
-                        // Check if this is a DAP event message matching our predicate
-                        if let dap::Message::Event(event) = message.as_ref()
-                            && matches(&event.event)
-                        {
-                            return Ok(event.clone());
-                        }
-                        // If it's not the event we're looking for, continue waiting
-                    }
-                    Err(err) => {
-                        return Err(err).context("Failed to receive an event from the server");
-                    }
-                }
-            }
+        let stop = async {
+            stop.await
+                .context("Failed to receive an event from the server")
         };
-
         match timeout {
-            Some(duration) => match tokio::time::timeout(duration, wait_future).await {
-                Ok(result) => result.map(Some),
-                Err(_) => Ok(None),
-            },
-            None => {
-                // No timeout - wait indefinitely
-                wait_future.await.map(Some)
-            }
+            Some(duration) => tokio::time::timeout(duration, stop).await.ok().transpose(),
+            None => stop.await.map(Some),
         }
     }
 }
@@ -1094,16 +1047,17 @@ pub(crate) fn merge_exception_filters(
     }
 }
 
+/// What a secondary client gets back once the proxy has written its request
+/// to the adapter.
 #[derive(Debug)]
-pub struct ListenerPayload {
+pub struct PendingReply {
     /// The seq the request was sent to the adapter with.
     pub seq: Seq,
     /// The adapter's response to the request.
     pub response: oneshot::Receiver<dap::Response>,
-    /// Messages relayed from the adapter, plus injected events, starting just before the
-    /// request was sent so follow-up events can't be missed.
-    /// Uses Arc<Message> so receivers get a cheap refcount clone instead of deep-cloning.
-    pub messages: broadcast::Receiver<Arc<dap::Message>>,
+    /// The first stopped, exited or terminated event the adapter sends after
+    /// the request, for callers that wait for the debuggee to stop.
+    pub stop: oneshot::Receiver<dap::Event>,
 }
 
 #[cfg(test)]
@@ -1423,9 +1377,9 @@ mod tests {
         assert_eq!(ids, vec!["raised", "thrown", "uncaught"]);
     }
 
-    /// The reply to a request the mock adapter answers with `body`. Its
-    /// broadcast sender is dropped, so waiting for follow-up events fails.
-    fn answered(request_seq: Seq, body: ResponseBody) -> ListenerPayload {
+    /// The reply to a request the mock adapter answers with `body`. Its stop
+    /// sender is dropped, so waiting for the debuggee to stop fails.
+    fn answered(request_seq: Seq, body: ResponseBody) -> PendingReply {
         let (response_tx, response) = oneshot::channel();
         response_tx
             .send(dap::Response {
@@ -1436,77 +1390,43 @@ mod tests {
                 body,
             })
             .expect("the response receiver is still held");
-        let (_, messages) = broadcast::channel::<Arc<dap::Message>>(16);
-        ListenerPayload {
+        let (_, stop) = oneshot::channel();
+        PendingReply {
             seq: request_seq,
             response,
-            messages,
+            stop,
         }
-    }
-
-    fn make_response(request_seq: Seq) -> dap::Message {
-        dap::Response {
-            seq: Seq(1),
-            request_seq,
-            success: true,
-            message: None,
-            body: ResponseBody::Threads(ThreadsResponseBody {
-                threads: vec![],
-                ..Default::default()
-            }),
-        }
-        .into()
-    }
-
-    fn make_event() -> dap::Message {
-        dap::Event::new(EventKind::Stopped(StoppedEventBody {
-            reason: StoppedReason::Breakpoint,
-            thread_id: Some(ThreadId(1)),
-            all_threads_stopped: Some(true),
-            ..Default::default()
-        }))
-        .into()
     }
 
     #[tokio::test]
-    async fn test_wait_for_events_timeout_finds_matching_event() {
-        let (tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-        let mut rx = tx.subscribe();
+    async fn wait_for_stop_returns_the_stop_event() {
+        let (stop_tx, stop) = oneshot::channel();
+        stop_tx
+            .send(dap::Event::new(EventKind::Stopped(StoppedEventBody {
+                reason: StoppedReason::Breakpoint,
+                thread_id: Some(ThreadId(1)),
+                all_threads_stopped: Some(true),
+                ..Default::default()
+            })))
+            .expect("the stop receiver is still held");
 
-        // Send a non-matching response, then the matching stopped event
-        tx.send(Arc::new(make_response(Seq(1)))).unwrap();
-        tx.send(Arc::new(make_event())).unwrap();
-
-        let event = helpers::wait_for_events_timeout(
-            |kind| matches!(kind, EventKind::Stopped(_)),
-            &mut rx,
-            Some(std::time::Duration::from_secs(1)),
-        )
-        .await
-        .unwrap()
-        .expect("the stopped event should arrive before the timeout");
+        let event = helpers::wait_for_stop(stop, Some(std::time::Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .expect("the stopped event should arrive before the timeout");
 
         assert!(matches!(event.event, EventKind::Stopped(_)));
     }
 
-    #[tokio::test]
-    async fn test_wait_for_events_timeout_times_out() {
-        let (tx, _) = broadcast::channel::<Arc<dap::Message>>(16);
-        let mut rx = tx.subscribe();
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_stop_times_out_while_the_debuggee_runs() {
+        let (_stop_tx, stop) = oneshot::channel();
 
-        // Send only a response (no matching event)
-        tx.send(Arc::new(make_response(Seq(1)))).unwrap();
-
-        let result = helpers::wait_for_events_timeout(
-            |kind| matches!(kind, EventKind::Stopped(_)),
-            &mut rx,
-            Some(std::time::Duration::from_millis(50)),
-        )
-        .await;
+        let result = helpers::wait_for_stop(stop, Some(std::time::Duration::from_secs(5))).await;
 
         assert!(
             matches!(result, Ok(None)),
-            "Should time out when no matching event arrives, got {result:?}"
+            "a stop that never comes should time out, got {result:?}"
         );
     }
 
@@ -1585,7 +1505,7 @@ mod tests {
     }
 
     /// Answers the next request with a successful `next` response, then drops
-    /// its broadcast sender.
+    /// its stop sender.
     fn spawn_next_response_mock(mut rx: mpsc::UnboundedReceiver<ProxyRequest>) {
         tokio::spawn(async move {
             if let Some(req) = rx.recv().await {
@@ -1596,30 +1516,29 @@ mod tests {
         });
     }
 
+    /// A reply the mock adapter never sends, with the senders that keep it
+    /// pending while they live.
     fn never_answered(
         seq: Seq,
     ) -> (
-        ListenerPayload,
-        (
-            oneshot::Sender<dap::Response>,
-            broadcast::Sender<Arc<dap::Message>>,
-        ),
+        PendingReply,
+        (oneshot::Sender<dap::Response>, oneshot::Sender<dap::Event>),
     ) {
         let (response_tx, response) = oneshot::channel();
-        let (msg_tx, messages) = broadcast::channel::<Arc<dap::Message>>(16);
+        let (stop_tx, stop) = oneshot::channel();
         (
-            ListenerPayload {
+            PendingReply {
                 seq,
                 response,
-                messages,
+                stop,
             },
-            (response_tx, msg_tx),
+            (response_tx, stop_tx),
         )
     }
 
-    /// Accepts every request but never answers, keeping the response stream
-    /// open the way a wedged adapter that still emits other traffic does.
-    /// Assigns each request a backend seq starting at 100 and records it.
+    /// Accepts every request but never answers, keeping its reply pending the
+    /// way a wedged adapter does. Assigns each request a backend seq starting
+    /// at 100 and records it.
     fn spawn_unanswered_mock(
         mut rx: mpsc::UnboundedReceiver<ProxyRequest>,
     ) -> Arc<std::sync::Mutex<Vec<dap::Request>>> {
@@ -1636,9 +1555,9 @@ mod tests {
                     .lock()
                     .expect("request recorder mutex should not be poisoned")
                     .push(dap_req.clone());
-                let (payload, payload_senders) = never_answered(dap_req.seq);
-                senders.push(payload_senders);
-                let _ = req.result.send(payload);
+                let (reply, reply_senders) = never_answered(dap_req.seq);
+                senders.push(reply_senders);
+                let _ = req.result.send(reply);
             }
         });
         received
@@ -1786,7 +1705,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stuck_cancel_hand_off_cannot_hold_back_the_timeout() {
         let (client, mut rx) = make_client_with_caps(Some(cancellable()));
-        // Takes every request but only hands back the listener for non-cancel
+        // Takes every request but only hands back the reply for non-cancel
         // ones; a cancel's oneshot is held open forever, like a stuck proxy.
         tokio::spawn(async move {
             let mut senders = Vec::new();
@@ -1796,9 +1715,9 @@ mod tests {
                     held_cancels.push(req);
                     continue;
                 }
-                let (payload, payload_senders) = never_answered(req.request.seq);
-                senders.push(payload_senders);
-                let _ = req.result.send(payload);
+                let (reply, reply_senders) = never_answered(req.request.seq);
+                senders.push(reply_senders);
+                let _ = req.result.send(reply);
             }
         });
 
@@ -1894,7 +1813,7 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_for_an_event_on_a_closed_stream_is_an_error() {
-        // The mock drops its broadcast sender right after answering.
+        // The mock drops its stop sender right after answering.
         let (client, rx) = make_client_with_caps(None);
         spawn_next_response_mock(rx);
         client

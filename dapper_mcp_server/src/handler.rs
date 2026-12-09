@@ -22,6 +22,7 @@ use dapper_control_api::DapperControlPlaneClient;
 use dapper_control_api::DeniedByAccessPolicy;
 use dapper_control_api::RejectedByDebugger;
 use dapper_control_api::RenderedResponse;
+use dapper_control_api::is_transport_disconnect;
 use dapper_control_api::render;
 use dapper_control_api::resolve_unique_session;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
@@ -166,7 +167,8 @@ enum ToolCallFlag {
     DeniedByAccessPolicy,
 }
 
-/// The span `call_tool` runs each tool in; it declares the outcome flags.
+/// The span `call_tool` runs each tool in; it declares the outcome flags and
+/// the targeted proxy session id.
 fn tool_call_span() -> Span {
     tracing::info_span!(
         "mcp_tool_call",
@@ -174,7 +176,12 @@ fn tool_call_span() -> Span {
         truncated = tracing::field::Empty,
         rejected_by_debugger = tracing::field::Empty,
         denied_by_access_policy = tracing::field::Empty,
+        proxy_session_id = tracing::field::Empty,
     )
+}
+
+fn record_proxy_session_id(session_id: &SessionId) {
+    Span::current().record("proxy_session_id", session_id.as_str());
 }
 
 /// Set an outcome flag on the current tool call when `raised`. Only ever
@@ -261,6 +268,16 @@ impl McpHandler {
         self.cached_client
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn evict_cached_if_same(&self, client: &Arc<DapperControlPlaneClient>) {
+        let mut cache = self.cached_mut();
+        if cache
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(&cached.client, client))
+        {
+            *cache = None;
+        }
     }
 
     fn set_last_session_id(&self, session_id: &SessionId) {
@@ -380,6 +397,7 @@ impl McpHandler {
                 if let Some((client, session)) = candidate
                     && session.is_active()
                 {
+                    record_proxy_session_id(&want);
                     tracing::info!(
                         cache_hit = true,
                         lookup_duration_us = start.elapsed().as_micros() as u64,
@@ -418,6 +436,7 @@ impl McpHandler {
             }
         };
 
+        record_proxy_session_id(&resolved_id);
         tracing::info!(
             cache_hit = false,
             lookup_duration_us = start.elapsed().as_micros() as u64,
@@ -769,9 +788,16 @@ Example:
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
-        // When stopping, the server shuts down immediately. Connection errors
-        // are expected.
-        let _ = client.stop().await;
+        match client.stop().await {
+            Ok(()) => {}
+            Err(e) if is_transport_disconnect(&e) => {
+                // Pre-drain proxies exit right after receiving `stop`, closing
+                // the HTTP/2 stream before flushing the reply.
+                tracing::debug!(error = %e, "Control plane disconnected during stop");
+            }
+            Err(e) => return Ok(self.client_err("Error stopping session", &e)),
+        }
+        self.evict_cached_if_same(&client);
         let result = ControlPlaneResult {
             result: "Dapper proxy server stopped.",
             context: None,
@@ -810,6 +836,7 @@ Example:
         let Parameters(SessionTargeted { session_id, .. }) = request;
         Ok(match self.resolve_session(session_id.as_ref()) {
             Ok(session) => {
+                record_proxy_session_id(&session.session_id);
                 let output = serde_json::json!({
                     "debugger_args": session.debugger_args,
                     "dapper_config": self.config,
@@ -1181,20 +1208,11 @@ impl ServerHandler for McpHandler {
         let result = self.tool_router.call(tcc).instrument(span.clone()).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        // Read the proxy session ID from the cached client (set by get_client
-        // during tool execution). This lets us correlate MCP tool calls back to
-        // the proxy session they targeted.
-        let cached = self.cached();
-        let proxy_session_id = cached
-            .as_ref()
-            .map(|c| c.session.session_id.as_str())
-            .unwrap_or("");
-
         // No `%`/`?` on `tool_reason`: a sigil formats the `Option` itself and
         // logs "None" where the bare value omits the field. Logged inside the
-        // tool's span so the outcome flags it recorded are attached. The
-        // `dapper_event` field is what telemetry selects on, so the messages
-        // can change without breaking it.
+        // tool's span so the outcome flags and `proxy_session_id` it recorded
+        // are attached. The `dapper_event` field is what telemetry selects on,
+        // so the messages can change without breaking it.
         span.in_scope(|| match &result {
             Ok(CallToolResponse::Complete(r)) if r.is_error.unwrap_or(false) => {
                 tracing::warn!(
@@ -1202,7 +1220,6 @@ impl ServerHandler for McpHandler {
                     mcp_tool_name = %tool_name,
                     mcp_client_name = %mcp_client_name,
                     tool_reason = tool_reason.as_deref(),
-                    proxy_session_id,
                     duration_ms,
                     "tool_call_error"
                 );
@@ -1213,7 +1230,6 @@ impl ServerHandler for McpHandler {
                     mcp_tool_name = %tool_name,
                     mcp_client_name = %mcp_client_name,
                     tool_reason = tool_reason.as_deref(),
-                    proxy_session_id,
                     duration_ms,
                     error = %e,
                     "tool_call_failed"
@@ -1225,7 +1241,6 @@ impl ServerHandler for McpHandler {
                     mcp_tool_name = %tool_name,
                     mcp_client_name = %mcp_client_name,
                     tool_reason = tool_reason.as_deref(),
-                    proxy_session_id,
                     duration_ms,
                     "tool_call"
                 );

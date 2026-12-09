@@ -1151,6 +1151,174 @@ async fn rejected_raw_dap_and_memory_tools_record_rejected_by_debugger() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn stop_command_propagates_errors_and_clears_cached_client() {
+    let minimal = Policy::try_new(Preset::Minimal.operations()).expect("preset is a whole policy");
+    let denied = FakeSession::start_under(
+        FakeControlPlane {
+            stop_outcome: FakeStopOutcome::Ok,
+            ..Default::default()
+        },
+        minimal,
+    )
+    .await;
+    let denied_handler = denied.handler();
+    let denied_result = call_tool_e2e_with(denied_handler.clone(), "debug_stop_command", json!({}))
+        .await
+        .expect("MCP layer should succeed");
+    assert_eq!(denied_result.is_error, Some(true));
+    assert!(
+        text_of(&denied_result).contains("Error stopping session"),
+        "got {}",
+        text_of(&denied_result)
+    );
+    assert!(
+        denied_handler.cached().is_some(),
+        "a refused stop leaves the session running and should keep the cached client"
+    );
+    let denied_events = events_from_call(denied.handler(), "debug_stop_command", json!({})).await;
+    let denied_event = find_event(&denied_events, "tool_call_error");
+    assert_eq!(
+        event_field(denied_event, "denied_by_access_policy"),
+        Some("true"),
+        "policy refusal on stop must be flagged; got {denied_event}"
+    );
+
+    let rejected = FakeSession::start(FakeControlPlane {
+        stop_outcome: FakeStopOutcome::Rejected("cannot detach".to_owned()),
+        ..Default::default()
+    })
+    .await;
+    let rejected_events =
+        events_from_call(rejected.handler(), "debug_stop_command", json!({})).await;
+    let rejected_event = find_event(&rejected_events, "tool_call_error");
+    assert_eq!(
+        event_field(rejected_event, "rejected_by_debugger"),
+        Some("true"),
+        "debugger rejection on stop must be flagged; got {rejected_event}"
+    );
+
+    let failed = FakeSession::start(FakeControlPlane {
+        stop_outcome: FakeStopOutcome::Error("backend unavailable".to_owned()),
+        ..Default::default()
+    })
+    .await;
+    let failed_result = call_tool_e2e_with(failed.handler(), "debug_stop_command", json!({}))
+        .await
+        .expect("MCP layer should succeed");
+    assert_eq!(failed_result.is_error, Some(true));
+    assert!(
+        text_of(&failed_result).contains("Error stopping session: backend unavailable"),
+        "non-disconnect stop error must propagate; got {}",
+        text_of(&failed_result)
+    );
+
+    let ok_session = FakeSession::start(FakeControlPlane {
+        stop_outcome: FakeStopOutcome::Ok,
+        ..Default::default()
+    })
+    .await;
+    let handler = ok_session.handler();
+    handler.get_client(None).expect("warm cached_client");
+    assert!(handler.cached().is_some());
+    let ok_result = call_tool_e2e_with(handler.clone(), "debug_stop_command", json!({}))
+        .await
+        .expect("MCP layer should succeed");
+    assert_eq!(ok_result.is_error, Some(false));
+    assert_eq!(text_of(&ok_result), "Dapper proxy server stopped.");
+    assert!(
+        handler.cached().is_none(),
+        "stopping a session must clear its cached client"
+    );
+
+    // Stopping a session still attributes `proxy_session_id` to its own
+    // `tool_call` event, while later calls that fail to resolve another
+    // session or do not target a session must not inherit the stopped id.
+    let stop_events = events_from_call(handler.clone(), "debug_stop_command", json!({})).await;
+    let stop_event = find_event(&stop_events, "tool_call");
+    assert_eq!(
+        event_field(stop_event, "proxy_session_id"),
+        Some("\"fake\""),
+        "stop must record its own proxy_session_id; got {stop_event}"
+    );
+    let missing_events = events_from_call(
+        handler.clone(),
+        "debug_threads_command",
+        json!({"session_id": "missing"}),
+    )
+    .await;
+    let missing_event = find_event(&missing_events, "tool_call_error");
+    assert_eq!(
+        event_field(missing_event, "proxy_session_id"),
+        None,
+        "a failed lookup for another session must not inherit the prior session id; got {missing_event}"
+    );
+    let list_events = events_from_call(handler, "debug_sessions_command", json!({})).await;
+    let list_event = find_event(&list_events, "tool_call");
+    assert_eq!(
+        event_field(list_event, "proxy_session_id"),
+        None,
+        "non-session tools must not inherit a prior session id; got {list_event}"
+    );
+}
+
+#[test]
+fn stop_command_tolerates_mid_rpc_shutdown_disconnect_and_evicts_cache() {
+    let server_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("server runtime");
+    let client_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("client runtime");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let server = server_runtime
+        .block_on(dapper_control_api::serve(
+            None,
+            FakeControlPlane {
+                stop_outcome: FakeStopOutcome::DropMidRpc(Arc::clone(&entered)),
+                ..Default::default()
+            },
+            Policy::UNRESTRICTED,
+        ))
+        .expect("serve fake control plane");
+    let store = isolated_store();
+    let session = SessionInfo::generate("dropping".into(), Some(server.port), None, None, None);
+    store.save(&session).expect("save fake session");
+
+    let handler = full_toolset_handler_with(McpServerEnv {
+        sessions: store.clone(),
+        ..isolated_env()
+    });
+    handler.get_client(None).expect("warm cached_client");
+    assert!(handler.cached().is_some());
+
+    let handler_for_call = handler.clone();
+    let stop_call = client_runtime.spawn(async move {
+        call_tool_e2e_with(handler_for_call, "debug_stop_command", json!({})).await
+    });
+
+    server_runtime.block_on(entered.notified());
+    // Drop the server runtime without replying, simulating a pre-drain proxy
+    // exiting while `stop` is in flight.
+    drop(server_runtime);
+
+    let result = client_runtime
+        .block_on(stop_call)
+        .expect("stop call task should not panic")
+        .expect("MCP layer should succeed");
+    let _ = store.delete(&session);
+
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(text_of(&result), "Dapper proxy server stopped.");
+    assert!(
+        handler.cached().is_none(),
+        "stopping a session that disconnected mid-reply must still evict cached_client"
+    );
+}
+
 /// The refusal crosses the real gRPC control plane, so this also covers its
 /// classification surviving the wire.
 #[tokio::test(flavor = "current_thread")]
@@ -1771,6 +1939,16 @@ fn unfaked<T>() -> anyhow::Result<T> {
 }
 
 #[derive(Default)]
+enum FakeStopOutcome {
+    #[default]
+    Unfaked,
+    Ok,
+    DropMidRpc(Arc<tokio::sync::Notify>),
+    Rejected(String),
+    Error(String),
+}
+
+#[derive(Default)]
 struct FakeControlPlane {
     threads: Vec<Thread>,
     /// Threads listed here get their stack traces answered in this order,
@@ -1786,6 +1964,8 @@ struct FakeControlPlane {
     /// The error text `eval_repl` fails with as a rejected `evaluate`
     /// request; unfaked when `None`.
     eval_rejection: Option<String>,
+    /// Outcome returned by `stop`.
+    stop_outcome: FakeStopOutcome,
     /// The `Expansion` each `threads`/`stack_trace` call received, by call.
     expansions: Arc<Mutex<Vec<(&'static str, Expansion)>>>,
 }
@@ -1842,7 +2022,21 @@ impl DapperControlPlane for FakeControlPlane {
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
-        unfaked()
+        match &self.stop_outcome {
+            FakeStopOutcome::Unfaked => unfaked(),
+            FakeStopOutcome::Ok => Ok(()),
+            FakeStopOutcome::DropMidRpc(entered) => {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+            FakeStopOutcome::Rejected(message) => Err(DapRequestRejected {
+                command: "disconnect".to_owned(),
+                message: message.clone(),
+            }
+            .into()),
+            FakeStopOutcome::Error(message) => anyhow::bail!("{message}"),
+        }
     }
 
     async fn threads(

@@ -68,9 +68,11 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
+use tonic::ConnectError;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::TimeoutExpired;
 use tonic::metadata::Ascii;
 use tonic::metadata::MetadataMap;
 use tonic::metadata::MetadataValue;
@@ -631,6 +633,36 @@ fn status_error(status: Status) -> anyhow::Error {
         Some(ErrorKind::OperationNotPermitted) => anyhow::Error::new(DeniedByAccessPolicy(message)),
         None => anyhow::Error::msg(message),
     }
+}
+
+/// Whether `err` is a post-connect gRPC transport disconnect (e.g. a pre-drain
+/// proxy that exited before flushing its `stop` reply), as distinct from a
+/// policy refusal, debugger rejection, server-returned error, deadline/cancel
+/// status, connect failure, or protocol error.
+pub fn is_transport_disconnect(err: &anyhow::Error) -> bool {
+    let Some(status) = err.chain().find_map(|cause| cause.downcast_ref::<Status>()) else {
+        return false;
+    };
+    if !matches!(status.code(), Code::Unknown | Code::Unavailable) || status.source().is_none() {
+        return false;
+    }
+    if err
+        .chain()
+        .any(|cause| cause.is::<ConnectError>() || cause.is::<TimeoutExpired>())
+    {
+        return false;
+    }
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
 }
 
 /// Upper bound on a decoded control-plane response. Tonic's 4 MiB default
@@ -1817,6 +1849,118 @@ mod tests {
         client_runtime
             .block_on(stop_call)?
             .context("the stop call should get its reply before the server goes away")
+    }
+
+    #[test]
+    fn is_transport_disconnect_distinguishes_mid_rpc_drop_from_other_errors() -> anyhow::Result<()>
+    {
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let gate = StopGate::default();
+        let server = TestServer::new(Arc::new(AtomicBool::new(false))).with_stop_gate(gate.clone());
+        let control_plane_server =
+            server_runtime.block_on(serve(None, server, Policy::UNRESTRICTED))?;
+        let port = control_plane_server.port;
+        let stop_call = client_runtime
+            .spawn(async move { DapperControlPlaneClient::for_port(port).stop().await });
+
+        server_runtime.block_on(gate.entered.notified());
+        // Drop the server runtime without replying, simulating a pre-drain
+        // proxy that exits while the `stop` RPC is in flight.
+        drop(server_runtime);
+
+        let mid_rpc_err = client_runtime
+            .block_on(stop_call)?
+            .expect_err("dropping the server mid-RPC must fail the stop call");
+        assert!(
+            is_transport_disconnect(&mid_rpc_err),
+            "mid-RPC server drop should classify as a transport disconnect: {mid_rpc_err:?}"
+        );
+
+        let closed_port = client_runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = Port::try_new(listener.local_addr()?.port()).expect("non-zero port");
+            drop(listener);
+            Ok::<_, anyhow::Error>(port)
+        })?;
+        let refused_err = client_runtime
+            .block_on(DapperControlPlaneClient::for_port(closed_port).stop())
+            .expect_err("dialing a closed port must fail");
+        assert!(
+            !is_transport_disconnect(&refused_err),
+            "ConnectionRefused must not classify as a shutdown disconnect: {refused_err:?}"
+        );
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("h2 protocol error")]
+        struct NonIoError;
+
+        let mut cancelled_with_source = Status::cancelled("cancelled");
+        cancelled_with_source.set_source(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "pipe closed",
+        )));
+        let mut deadline_with_source = Status::deadline_exceeded("deadline exceeded");
+        deadline_with_source.set_source(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "pipe closed",
+        )));
+
+        for (label, err) in [
+            (
+                "DeniedByAccessPolicy",
+                anyhow::Error::new(DeniedByAccessPolicy("stop refused".to_owned())),
+            ),
+            (
+                "RejectedByDebugger",
+                anyhow::Error::new(RejectedByDebugger("cannot detach".to_owned())),
+            ),
+            (
+                "server Unknown",
+                status_error(Status::unknown("backend unavailable")),
+            ),
+            (
+                "server Internal",
+                status_error(Status::internal("internal failure")),
+            ),
+            (
+                "non-IO sourced status",
+                status_error(Status::from_error(Box::new(NonIoError))),
+            ),
+            (
+                "unlisted IO kind",
+                status_error(Status::from_error(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                )))),
+            ),
+            (
+                "connect-phase reset",
+                status_error(Status::from_error(Box::new(ConnectError(Box::new(
+                    std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"),
+                ))))),
+            ),
+            (
+                "timeout expired",
+                status_error(Status::from_error(Box::new(TimeoutExpired(())))),
+            ),
+            ("sourced Cancelled", status_error(cancelled_with_source)),
+            (
+                "sourced DeadlineExceeded",
+                status_error(deadline_with_source),
+            ),
+        ] {
+            assert!(
+                !is_transport_disconnect(&err),
+                "{label} must not classify as a transport disconnect: {err:?}"
+            );
+        }
+
+        Ok(())
     }
 
     #[tokio::test]

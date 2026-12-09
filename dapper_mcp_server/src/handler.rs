@@ -394,17 +394,18 @@ impl McpHandler {
                         .filter(|cached| cached.session.session_id == want)
                         .map(|cached| (Arc::clone(&cached.client), cached.session.clone()))
                 };
-                if let Some((client, session)) = candidate
-                    && session.is_active()
-                {
-                    record_proxy_session_id(&want);
-                    tracing::info!(
-                        cache_hit = true,
-                        lookup_duration_us = start.elapsed().as_micros() as u64,
-                        control_plane_session_id = %want,
-                        "dapper_mcp_session_lookup"
-                    );
-                    return Ok(client);
+                if let Some((client, session)) = candidate {
+                    if session.is_active() {
+                        record_proxy_session_id(&want);
+                        tracing::info!(
+                            cache_hit = true,
+                            lookup_duration_us = start.elapsed().as_micros() as u64,
+                            control_plane_session_id = %want,
+                            "dapper_mcp_session_lookup"
+                        );
+                        return Ok(client);
+                    }
+                    self.evict_cached_if_same(&client);
                 }
             }
         }
@@ -412,13 +413,31 @@ impl McpHandler {
         // Slow path: resolve the session (FS scan + liveness check), then reuse
         // the cached gRPC client if it targets the resolved session, otherwise
         // construct and cache a new one.
-        let session = self.resolve_session(session_id)?;
+        let session = match self.resolve_session(session_id) {
+            Ok(session) => session,
+            Err(e) => {
+                let candidate = self
+                    .cached()
+                    .as_ref()
+                    .map(|cached| (Arc::clone(&cached.client), cached.session.clone()));
+                if let Some((client, cached_session)) = candidate
+                    && !cached_session.is_active()
+                {
+                    self.evict_cached_if_same(&client);
+                }
+                return Err(e);
+            }
+        };
         let resolved_id = session.session_id.clone();
 
         let reused = self
             .cached()
             .as_ref()
-            .filter(|cached| cached.session.session_id == resolved_id)
+            .filter(|cached| {
+                cached.session.session_id == resolved_id
+                    && cached.session.control_plane_port == session.control_plane_port
+                    && cached.session.pid == session.pid
+            })
             .map(|cached| Arc::clone(&cached.client));
 
         let client = match reused {

@@ -1319,6 +1319,92 @@ fn stop_command_tolerates_mid_rpc_shutdown_disconnect_and_evicts_cache() {
     );
 }
 
+#[test]
+fn get_client_slow_path_checks_port_and_pid_and_evicts_dead_entries() {
+    let (_listener_a, session_a) = live_session("shared-id");
+    let (_listener_b, session_b) = live_session("shared-id");
+    let env = McpServerEnv {
+        startup_session_id: Some(SessionId::from("shared-id")),
+        ..isolated_env()
+    };
+    let store = env.sessions.clone();
+    store
+        .save(&session_b)
+        .expect("seed active session on port b");
+    let handler = full_toolset_handler_with(env);
+
+    let stale_port_client = Arc::new(DapperControlPlaneClient::for_port(
+        session_a.control_plane_port.unwrap(),
+    ));
+    *handler.cached_client.write().unwrap() = Some(CachedClient {
+        client: Arc::clone(&stale_port_client),
+        session: session_a,
+    });
+    let resolved_after_port_change = handler
+        .get_client(None)
+        .expect("slow path should resolve session_b");
+    assert!(
+        !Arc::ptr_eq(&resolved_after_port_change, &stale_port_client),
+        "slow path must not reuse a cached client targeting a different port"
+    );
+    assert_eq!(
+        handler
+            .cached()
+            .as_ref()
+            .unwrap()
+            .session
+            .control_plane_port,
+        session_b.control_plane_port
+    );
+
+    let mut wrong_pid_session = session_b.clone();
+    wrong_pid_session.pid = session_b.pid.wrapping_add(1);
+    let stale_pid_client = Arc::new(DapperControlPlaneClient::for_port(
+        session_b.control_plane_port.unwrap(),
+    ));
+    *handler.cached_client.write().unwrap() = Some(CachedClient {
+        client: Arc::clone(&stale_pid_client),
+        session: wrong_pid_session,
+    });
+    let resolved_after_pid_change = handler
+        .get_client(None)
+        .expect("slow path should resolve session_b");
+    assert!(
+        !Arc::ptr_eq(&resolved_after_pid_change, &stale_pid_client),
+        "slow path must not reuse a cached client for a different pid"
+    );
+    assert_eq!(
+        handler.cached().as_ref().unwrap().session.pid,
+        session_b.pid
+    );
+
+    store.delete(&session_b).expect("clean up session_b");
+
+    let fast_handler = full_toolset_handler();
+    let dead_sid = SessionId::from("dead-session");
+    let dead = SessionInfo::generate(dead_sid.clone(), None, None, None, None);
+    assert!(!dead.is_active());
+    *fast_handler.cached_client.write().unwrap() = Some(CachedClient {
+        client: Arc::new(DapperControlPlaneClient::discover(isolated_store(), None)),
+        session: dead.clone(),
+    });
+    assert!(fast_handler.get_client(Some(&dead_sid)).is_err());
+    assert!(
+        fast_handler.cached().is_none(),
+        "dead cached entry must be evicted on fast-path liveness miss"
+    );
+
+    *handler.cached_client.write().unwrap() = Some(CachedClient {
+        client: Arc::new(DapperControlPlaneClient::discover(isolated_store(), None)),
+        session: dead,
+    });
+    assert!(handler.get_client(None).is_err());
+    assert!(
+        handler.cached().is_none(),
+        "dead cached entry must be evicted when slow-path resolution fails"
+    );
+}
+
 /// The refusal crosses the real gRPC control plane, so this also covers its
 /// classification surviving the wire.
 #[tokio::test(flavor = "current_thread")]

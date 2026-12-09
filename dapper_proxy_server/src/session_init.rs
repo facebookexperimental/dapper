@@ -66,6 +66,7 @@ pub(crate) use self::breakpoints::validate_exception_filter_ids;
 use crate::dapper_event::ControlPlaneStatus;
 use crate::dapper_event::DapperEvent;
 use crate::debug_session_tracker::SessionDisconnect;
+use crate::proxy::BackendActivity;
 use crate::transport::DuplexChannel;
 
 /// Default timeout for each wait in the DAP initialization handshake;
@@ -343,6 +344,10 @@ pub struct SessionInitializer {
     /// during the handshake also ends the post-init receive loop.
     debuggee_ended: bool,
     channel_closed: bool,
+    /// When set, tracks any message received from the backend adapter (including
+    /// secondary-client responses not forwarded to this channel) so the idle
+    /// timer reflects actual adapter silence.
+    backend_activity: Option<BackendActivity>,
 }
 
 /// The access policy this proxy's control plane enforces, and that control
@@ -382,6 +387,7 @@ impl SessionInitializer {
             child_spawn_tx: None,
             debuggee_ended: false,
             channel_closed: false,
+            backend_activity: None,
         }
     }
 
@@ -446,6 +452,14 @@ impl SessionInitializer {
     /// requests (subject to the `childSessions` config gates).
     pub fn with_child_spawn_tx(mut self, tx: mpsc::Sender<ChildSpawnRequest>) -> Self {
         self.child_spawn_tx = Some(tx);
+        self
+    }
+
+    /// Supply the proxy's backend activity tracker so secondary-client traffic
+    /// resets the post-handshake idle timeout even when nothing is forwarded to
+    /// this initializer's channel.
+    pub fn with_backend_activity(mut self, backend_activity: BackendActivity) -> Self {
+        self.backend_activity = Some(backend_activity);
         self
     }
 
@@ -1274,22 +1288,38 @@ impl SessionInitializer {
         &mut self,
         channel: &mut DuplexChannel,
     ) -> anyhow::Result<()> {
+        let idle_timeout = self.receive_idle_timeout;
+        let backend_activity = self.backend_activity.clone();
         while !self.debuggee_ended {
-            let Ok(received) =
-                tokio::time::timeout(self.receive_idle_timeout, self.recv_message(channel)).await
-            else {
-                // No DAP message arrived within the idle window: the adapter
-                // is wedged. Fail with a real error instead of hanging so a
-                // genuine hang surfaces as a failure rather than looking
-                // identical to a silent session that will never make progress.
-                error!(
-                    "No DAP message received in {:?}; treating the session as hung",
-                    self.receive_idle_timeout
-                );
-                return Err(SessionHungError {
-                    timeout: self.receive_idle_timeout,
+            let mut deadline = tokio::time::Instant::now() + idle_timeout;
+            // Pin one receive future across deadline extensions: `Message::read`
+            // is not cancel-safe, so dropping it mid-frame would corrupt the stream.
+            let received = {
+                let recv = self.recv_message(channel);
+                tokio::pin!(recv);
+                loop {
+                    tokio::select! {
+                        received = &mut recv => break received,
+                        () = tokio::time::sleep_until(deadline) => {
+                            if let Some(next_deadline) = backend_activity
+                                .as_ref()
+                                .map(|activity| activity.last_activity() + idle_timeout)
+                                .filter(|&next| next > deadline)
+                            {
+                                deadline = next_deadline;
+                                continue;
+                            }
+                            error!(
+                                "No DAP message received in {:?}; treating the session as hung",
+                                idle_timeout
+                            );
+                            return Err(SessionHungError {
+                                timeout: idle_timeout,
+                            }
+                            .into());
+                        }
+                    }
                 }
-                .into());
             };
 
             match received {
@@ -1383,6 +1413,8 @@ mod tests {
 
     use dapper_config::DapperConfig;
     use dapper_dap_protocol::capabilities::Capabilities;
+    use dapper_dap_protocol::data_types::Thread;
+    use dapper_dap_protocol::data_types::ThreadId;
     use dapper_dap_protocol::enums::StoppedReason;
     use dapper_dap_protocol::events::CapabilitiesEventBody;
     use dapper_dap_protocol::events::EventKind;
@@ -1393,6 +1425,8 @@ mod tests {
     use dapper_dap_protocol::requests::RequestCommand;
     use dapper_dap_protocol::requests::SetExceptionBreakpointsArguments;
     use dapper_dap_protocol::responses::ResponseBody;
+    use dapper_dap_protocol::responses::ThreadsResponseBody;
+    use dapper_session::Expansion;
     use dapper_session::config::BreakpointSpec;
     use dapper_session::config::DebugRequest;
     use dapper_session::config::SpawnConfig;
@@ -2635,6 +2669,130 @@ mod tests {
             session = session.with_adapter_exit(adapter_exit);
         }
         (control_plane, tokio::spawn(session.run(session_side)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_secondary_client_traffic_resets_idle_timeout_while_silence_still_hangs() {
+        let (mut adapter, proxy_backend) = DuplexChannel::in_memory(64 * 1024);
+        let (handshake_done_tx, handshake_done) = oneshot::channel();
+        let adapter_handle = tokio::spawn(async move {
+            let mut handshake_done_tx = Some(handshake_done_tx);
+            let mut seq = Seq(1);
+            let mut launch_seq = None;
+            while let Some(dap::Message::Request(req)) = adapter.recv().await? {
+                match &req.command {
+                    RequestCommand::Initialize(_) => {
+                        let body = ResponseBody::Initialize(Some(Capabilities {
+                            supports_configuration_done_request: Some(true),
+                            ..Default::default()
+                        }));
+                        adapter
+                            .send(response(&mut seq, req.seq, body).into())
+                            .await?;
+                    }
+                    RequestCommand::Launch(_) => {
+                        launch_seq = Some(req.seq);
+                        send_event(&mut adapter, &mut seq, EventKind::Initialized(None)).await?;
+                    }
+                    RequestCommand::ConfigurationDone(_) => {
+                        let Some(launch_seq) = launch_seq.take() else {
+                            anyhow::bail!("configurationDone before launch");
+                        };
+                        for (request_seq, body) in [
+                            (req.seq, ResponseBody::ConfigurationDone),
+                            (launch_seq, ResponseBody::Launch),
+                        ] {
+                            adapter
+                                .send(response(&mut seq, request_seq, body).into())
+                                .await?;
+                        }
+                        if let Some(tx) = handshake_done_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    RequestCommand::Threads => {
+                        let body = ResponseBody::Threads(ThreadsResponseBody {
+                            threads: vec![Thread {
+                                id: ThreadId(1),
+                                name: "main".to_owned(),
+                            }],
+                            ..Default::default()
+                        });
+                        adapter
+                            .send(response(&mut seq, req.seq, body).into())
+                            .await?;
+                    }
+                    other => anyhow::bail!("unexpected `{}` request", other.command_name()),
+                }
+            }
+            anyhow::Ok(())
+        });
+
+        let backend = Backend {
+            duplex: proxy_backend,
+            handle: None,
+            process_id: None,
+            exit_status: None,
+            adapter: None,
+        };
+        let proxy = ProxyServer::new(
+            backend,
+            DapperConfig::default(),
+            None,
+            SessionId::from("idle-activity-test"),
+            None,
+        );
+        let control_plane = proxy.create_client(ClientId::new("control-plane"));
+        let backend_activity = proxy.backend_activity();
+        let session_disconnect = control_plane.debug_session_tracker().session_disconnect();
+        let (proxy_side, session_side) = DuplexChannel::in_memory(64 * 1024);
+        let proxy_handle = tokio::spawn(proxy.run(proxy_side));
+
+        let idle_timeout = Duration::from_secs(10);
+        let session = SessionInitializer::new(launch_config(vec![], false), session_disconnect)
+            .with_receive_idle_timeout(idle_timeout)
+            .with_backend_activity(backend_activity);
+        let session_handle = tokio::spawn(session.run(session_side));
+
+        handshake_done.await.expect("handshake should finish");
+        let after_handshake = tokio::time::Instant::now();
+
+        // Secondary-client responses are filtered out of `main_client`, yet they
+        // must keep the session alive well past `idle_timeout`.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        control_plane
+            .threads(Expansion::NONE)
+            .await
+            .expect("first secondary threads request should succeed");
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            !session_handle.is_finished(),
+            "active secondary traffic past idle_timeout must keep the session alive"
+        );
+        control_plane
+            .threads(Expansion::NONE)
+            .await
+            .expect("second secondary threads request past idle_timeout should succeed");
+
+        // Now go truly silent: the session must fail with SessionHungError after
+        // `idle_timeout` from the last adapter response (at ~22s since handshake).
+        let err = session_handle
+            .await
+            .expect("session task panicked")
+            .expect_err("true adapter silence must still trigger SessionHungError");
+        assert!(
+            err.is::<SessionHungError>(),
+            "expected SessionHungError, got: {err:#}"
+        );
+        assert!(
+            after_handshake.elapsed() >= Duration::from_secs(22),
+            "idle timeout should fire 10s after the 12s response, elapsed: {:?}",
+            after_handshake.elapsed()
+        );
+
+        proxy_handle.abort();
+        adapter_handle.abort();
     }
 
     #[tokio::test(start_paused = true)]

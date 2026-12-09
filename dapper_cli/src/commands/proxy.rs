@@ -333,10 +333,12 @@ impl Proxy {
             let own_session_id = session_id.clone();
             let reported_token = override_token.clone();
             let session_disconnect = control_client.debug_session_tracker().session_disconnect();
+            let backend_activity = proxy_server.backend_activity();
             let handle = tokio::spawn(async move {
                 let mut initializer = SessionInitializer::new(session_config, session_disconnect)
                     .with_event_writer(event_writer)
-                    .with_policy(own_session_id, policy);
+                    .with_policy(own_session_id, policy)
+                    .with_backend_activity(backend_activity);
                 if let Some(token) = reported_token {
                     initializer = initializer.with_override_token(token);
                 }

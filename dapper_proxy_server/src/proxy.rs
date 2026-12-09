@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
 use dapper_config::DapperConfig;
 use dapper_dap_protocol::data_types::Seq;
@@ -194,6 +197,49 @@ impl PendingReplies {
     }
 }
 
+/// Records when the proxy last received a message from the debug adapter,
+/// including secondary-client responses not forwarded to the main client.
+#[derive(Clone, Debug)]
+pub struct BackendActivity {
+    origin: tokio::time::Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl Default for BackendActivity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackendActivity {
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn record(&self) {
+        let elapsed_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms.store(elapsed_ms, Ordering::Release);
+    }
+
+    pub(crate) fn last_activity(&self) -> tokio::time::Instant {
+        self.origin + Duration::from_millis(self.last_activity_ms.load(Ordering::Acquire))
+    }
+}
+
+struct BackendToClient {
+    backend_read: ReadChannel,
+    event_channel_rx: mpsc::UnboundedReceiver<Message>,
+    main_client: WriteChannel,
+    pending_replies: PendingReplies,
+    remapper: MessageRemapper,
+    debug_session_tracker: DebugSessionTracker,
+    session_stamp: Option<SessionId>,
+    backend_activity: BackendActivity,
+}
+
 /// Shared backend writer that allows both the main client (VS Code) and
 /// secondary clients (control plane) to write to the debug adapter.
 ///
@@ -234,6 +280,8 @@ pub struct ProxyServer {
     session_stamp: Option<SessionId>,
     /// Shared by every client so their breakpoint updates don't interleave.
     breakpoint_update_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Tracks when the backend adapter last sent any DAP message.
+    backend_activity: BackendActivity,
 }
 
 impl ProxyServer {
@@ -263,7 +311,12 @@ impl ProxyServer {
             config,
             session_stamp,
             breakpoint_update_lock: Arc::default(),
+            backend_activity: BackendActivity::new(),
         }
+    }
+
+    pub fn backend_activity(&self) -> BackendActivity {
+        self.backend_activity.clone()
     }
 
     pub fn create_client(&self, id: ClientId) -> ProxyClient {
@@ -306,15 +359,17 @@ impl ProxyServer {
             self.session_stamp.clone(),
         );
 
-        let backend_to_main_client_and_listeners_task = Self::backend_to_main_client_and_listeners(
-            backend_read,
-            self.event_channel_rx,
-            main_client_write,
-            pending_replies.clone(),
-            remapper,
-            self.debug_session_tracker.clone(),
-            self.session_stamp,
-        );
+        let backend_to_main_client_and_listeners_task =
+            Self::backend_to_main_client_and_listeners(BackendToClient {
+                backend_read,
+                event_channel_rx: self.event_channel_rx,
+                main_client: main_client_write,
+                pending_replies: pending_replies.clone(),
+                remapper,
+                debug_session_tracker: self.debug_session_tracker.clone(),
+                session_stamp: self.session_stamp,
+                backend_activity: self.backend_activity,
+            });
 
         let client_requests_task = Self::handle_client_requests(
             self.to_backend_rx,
@@ -403,15 +458,17 @@ impl ProxyServer {
         Ok(())
     }
 
-    async fn backend_to_main_client_and_listeners(
-        backend_read: ReadChannel,
-        mut event_channel_rx: mpsc::UnboundedReceiver<Message>,
-        mut main_client: WriteChannel,
-        pending_replies: PendingReplies,
-        remapper: MessageRemapper,
-        debug_session_tracker: DebugSessionTracker,
-        session_stamp: Option<SessionId>,
-    ) -> anyhow::Result<()> {
+    async fn backend_to_main_client_and_listeners(args: BackendToClient) -> anyhow::Result<()> {
+        let BackendToClient {
+            backend_read,
+            mut event_channel_rx,
+            mut main_client,
+            pending_replies,
+            remapper,
+            debug_session_tracker,
+            session_stamp,
+            backend_activity,
+        } = args;
         let mut event_seq_counter: i64 = 1;
         // `Message::read` is not cancel-safe: restarting it whenever an injected
         // event wins the `select!` would drop a half-read adapter message.
@@ -423,9 +480,13 @@ impl ProxyServer {
                 (read, result) = &mut backend_recv => {
                     backend_recv.set(recv_owned(read));
                     match result {
-                        Ok(Some(msg)) => (msg, MessageSource::Backend),
+                        Ok(Some(msg)) => {
+                            backend_activity.record();
+                            (msg, MessageSource::Backend)
+                        }
                         Ok(None) => break, // Backend closed
                         Err(ProtocolError::MessageTooLarge(dropped)) => {
+                            backend_activity.record();
                             tracing::warn!(
                                 dapper_event = %TelemetryEvent::DapMessageDropped,
                                 length = dropped.length,

@@ -2089,6 +2089,79 @@ async fn test_wire_content_length_case_insensitive() {
     assert!(matches!(parsed, Message::Event(_)));
 }
 
+#[tokio::test]
+async fn test_wire_duplicate_content_length_rejected() {
+    let body = r#"{"seq":1,"type":"request","command":"threads"}"#;
+    let len = body.len();
+    let cases = [
+        format!("Content-Length: {len}\r\nContent-Length: {len}\r\n\r\n{body}"),
+        format!(
+            "Content-Length: {len}\r\nContent-Length: {}\r\n\r\n{body}",
+            len + 1
+        ),
+        format!("Content-Length: {len}\r\ncontent-length: {len}\r\n\r\n{body}"),
+    ];
+    for data in cases {
+        let mut cursor = tokio::io::BufReader::new(data.as_bytes());
+        match Message::read(&mut cursor).await {
+            Err(ProtocolError::HeaderParseError(msg)) => {
+                assert!(
+                    msg.contains("Duplicate Content-Length"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("Expected duplicate Content-Length error for {data:?}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_wire_header_terminator_requires_exact_blank_line() {
+    let body = r#"{"seq":1,"type":"request","command":"threads"}"#;
+    let len = body.len();
+
+    let lf_only = format!("Content-Length: {len}\n\n{body}");
+    let mut cursor = tokio::io::BufReader::new(lf_only.as_bytes());
+    let msg = Message::read(&mut cursor)
+        .await
+        .expect("LF-only blank line terminator should parse")
+        .expect("should return Some(message)");
+    assert!(matches!(msg, Message::Request(_)));
+
+    let invalid_cases = [
+        format!("Content-Length: {len}\r\n   \r\n{body}"),
+        format!("Content-Length: {len}\r\n\t\n{body}"),
+        format!("Content-Length: {len}\r\n   "),
+        format!("Content-Length: {len}\r\n\r"),
+    ];
+    for data in invalid_cases {
+        let mut cursor = tokio::io::BufReader::new(data.as_bytes());
+        let result = Message::read(&mut cursor).await;
+        assert!(
+            matches!(result, Err(ProtocolError::HeaderParseError(_))),
+            "Expected HeaderParseError for {data:?}, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_wire_non_digit_content_length_rejected() {
+    let cases = [
+        "Content-Length: +42\r\n\r\n{}",
+        "Content-Length: -5\r\n\r\n{}",
+        "Content-Length: \r\n\r\n{}",
+        "Content-Length: 4_2\r\n\r\n{}",
+    ];
+    for data in cases {
+        let mut cursor = tokio::io::BufReader::new(data.as_bytes());
+        let result = Message::read(&mut cursor).await;
+        assert!(
+            matches!(result, Err(ProtocolError::HeaderParseError(_))),
+            "Expected HeaderParseError for {data:?}, got {result:?}"
+        );
+    }
+}
+
 #[test]
 fn test_parse_set_exception_breakpoints_response_no_body() {
     let msg = parse_message(json!({

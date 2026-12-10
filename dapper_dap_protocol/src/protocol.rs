@@ -307,8 +307,7 @@ impl Message {
                 )));
             }
 
-            let trimmed = line_buffer.trim_end();
-            if trimmed.is_empty() {
+            if line_buffer == "\r\n" || line_buffer == "\n" {
                 break;
             }
 
@@ -322,6 +321,8 @@ impl Message {
                 )));
             }
 
+            let trimmed = line_buffer.trim_end_matches(['\r', '\n']);
+
             // Use split_once(':') to handle header values containing colons.
             let Some((key, value)) = trimmed.split_once(':') else {
                 return Err(ProtocolError::HeaderParseError(line_buffer));
@@ -331,12 +332,22 @@ impl Message {
             // / HTTP); some real-world adapters ship `content-length` lowercase or
             // with extra whitespace around the key.
             if key.trim().eq_ignore_ascii_case("content-length") {
-                content_length = Some(
-                    value
-                        .trim()
-                        .parse()
-                        .map_err(|_| ProtocolError::HeaderParseError(line_buffer.clone()))?,
-                );
+                if content_length.is_some() {
+                    return Err(ProtocolError::HeaderParseError(
+                        "Duplicate Content-Length header".into(),
+                    ));
+                }
+                let trimmed_val = value.trim();
+                let parsed =
+                    if !trimmed_val.is_empty() && trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
+                        trimmed_val.parse().ok()
+                    } else {
+                        None
+                    };
+                let Some(len) = parsed else {
+                    return Err(ProtocolError::HeaderParseError(line_buffer));
+                };
+                content_length = Some(len);
             }
             // Other headers (e.g. Content-Type) are ignored per DAP spec.
         }

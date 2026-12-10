@@ -17,7 +17,7 @@ if ! python3 -c "import debugpy" 2>/dev/null; then
 fi
 
 cd "$PROJECT_ROOT"
-cargo build
+cargo build --package dapper_cli --bin dapper
 
 # Run debugpy as DAP adapter
 exec "$PROJECT_ROOT/target/debug/dapper" proxy process python3 -m debugpy.adapter "$@"

@@ -19,6 +19,6 @@ if ! command -v "$LLDB_DAP" &> /dev/null; then
 fi
 
 cd "$PROJECT_ROOT"
-cargo build
+cargo build --package dapper_cli --bin dapper
 
 exec "$PROJECT_ROOT/target/debug/dapper" proxy process "$LLDB_DAP" "$@"

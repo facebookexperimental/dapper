@@ -231,7 +231,7 @@ impl DebugSessionTracker {
                     inner.adapter_capabilities = caps.clone();
                 });
             }
-            if let ResponseBody::SetExceptionBreakpoints(_) = &response.body {
+            if response.command_name() == "setExceptionBreakpoints" {
                 let success = response.success;
                 let request_seq = response.request_seq;
                 self.with_inner(|inner| {
@@ -2304,5 +2304,42 @@ mod tests {
             "must not emit removal for /b's breakpoint when writing /a"
         );
         assert_eq!(chained.get_breakpoints("/b"), vec![bp10]);
+    }
+
+    #[test]
+    fn test_failed_unknown_set_exception_breakpoints_response_pops_pending() {
+        use dapper_dap_protocol::responses::UnknownResponseBody;
+
+        let tracker = test_tracker();
+        tracker.update_exception_filters(vec![ExceptionFilterEntry {
+            filter: "old".to_owned(),
+            condition: None,
+        }]);
+
+        let request = make_set_exception_breakpoints_request(Seq(7), vec!["new"]);
+        tracker.track_message_from_client(&Message::Request(request), ClientType::Main);
+
+        let failed_unknown = Response {
+            seq: Seq(20),
+            request_seq: Seq(7),
+            success: false,
+            message: Some("dropped oversized".to_owned()),
+            body: ResponseBody::Unknown(UnknownResponseBody {
+                command: "setExceptionBreakpoints".to_owned(),
+                body: None,
+                extra: Default::default(),
+            }),
+        };
+        tracker.track_message_to_client(&Message::Response(failed_unknown));
+
+        let installed = tracker.get_installed_exception_filters();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].filter, "old");
+
+        let late_success = make_set_exception_breakpoints_response(Seq(21), Seq(7), true);
+        tracker.track_message_to_client(&Message::Response(late_success));
+        let installed = tracker.get_installed_exception_filters();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].filter, "old");
     }
 }

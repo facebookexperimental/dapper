@@ -459,9 +459,17 @@ impl DebugSessionTracker {
         new_breakpoints: Vec<BreakpointInfo>,
     ) -> BreakpointDiff {
         self.with_inner(|inner| {
-            let old_breakpoints = inner
-                .breakpoint_state
-                .get_breakpoints(requested_source_path);
+            // Read only a direct entry under `resolved_source_path`: following
+            // `resolved`'s own alias would diff against another key that
+            // `replace_source` leaves untouched.
+            let old_breakpoints = resolved_source_path
+                .filter(|path| !path.is_empty())
+                .and_then(|resolved| inner.breakpoint_state.breakpoints.get(resolved).cloned())
+                .unwrap_or_else(|| {
+                    inner
+                        .breakpoint_state
+                        .get_breakpoints(requested_source_path)
+                });
             let diff = Self::compute_breakpoint_diff(&old_breakpoints, &new_breakpoints);
             inner.breakpoint_state.replace_source(
                 requested_source_path,
@@ -592,40 +600,27 @@ impl DebugSessionTracker {
         old_breakpoints: &[BreakpointInfo],
         new_breakpoints: &[BreakpointInfo],
     ) -> BreakpointDiff {
+        let mut old_matched = vec![false; old_breakpoints.len()];
         let mut to_add = Vec::new();
-        let mut to_remove = Vec::new();
 
-        // Find breakpoints to add (in new but not in old, or changed)
         for new_bp in new_breakpoints {
-            let existing = old_breakpoints
+            if let Some(old_idx) = old_breakpoints
                 .iter()
-                .find(|old_bp| old_bp.line == new_bp.line);
-
-            match existing {
-                Some(old_bp) if old_bp == new_bp => {
-                    // Same line, same contents - no change needed
-                }
-                Some(old_bp) => {
-                    // Same line, different contents - remove old, add new
-                    to_remove.push(old_bp.clone());
-                    to_add.push(new_bp.clone());
-                }
-                None => {
-                    // New breakpoint - add it
-                    to_add.push(new_bp.clone());
-                }
-            }
-        }
-
-        // Find breakpoints to remove (in old but not in new)
-        for old_bp in old_breakpoints {
-            if !new_breakpoints
-                .iter()
-                .any(|new_bp| new_bp.line == old_bp.line)
+                .enumerate()
+                .position(|(i, old_bp)| !old_matched[i] && old_bp == new_bp)
             {
-                to_remove.push(old_bp.clone());
+                old_matched[old_idx] = true;
+            } else {
+                to_add.push(new_bp.clone());
             }
         }
+
+        let to_remove: Vec<_> = old_breakpoints
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !old_matched[i])
+            .map(|(_, old_bp)| old_bp.clone())
+            .collect();
 
         tracing::debug!(
             to_add_count = to_add.len(),
@@ -2220,5 +2215,94 @@ mod tests {
         assert_eq!(bps.len(), 2);
         assert_eq!(bps[0].line, 10);
         assert_eq!(bps[1].line, 20);
+    }
+
+    #[test]
+    fn test_compute_breakpoint_diff_multiple_breakpoints_on_same_line() {
+        let bp = |line: i64, col: Option<i64>, id: i64, cond: Option<&str>| BreakpointInfo {
+            line,
+            column: col,
+            id: Some(id.into()),
+            verified: true,
+            condition: cond.map(str::to_owned),
+            ..Default::default()
+        };
+
+        let col5 = bp(10, Some(5), 1, None);
+        let col15 = bp(10, Some(15), 2, None);
+        let col15_cond = bp(10, Some(15), 2, Some("x > 0"));
+
+        let diff = DebugSessionTracker::compute_breakpoint_diff(
+            &[col5.clone(), col15.clone()],
+            &[col15.clone(), col5.clone()],
+        );
+        assert!(diff.to_add.is_empty() && diff.to_remove.is_empty());
+
+        let diff = DebugSessionTracker::compute_breakpoint_diff(
+            &[col5.clone(), col15.clone()],
+            std::slice::from_ref(&col5),
+        );
+        assert!(diff.to_add.is_empty());
+        assert_eq!(diff.to_remove, vec![col15.clone()]);
+
+        let diff = DebugSessionTracker::compute_breakpoint_diff(
+            std::slice::from_ref(&col5),
+            &[col5.clone(), col15.clone()],
+        );
+        assert_eq!(diff.to_add, vec![col15.clone()]);
+        assert!(diff.to_remove.is_empty());
+
+        let diff = DebugSessionTracker::compute_breakpoint_diff(
+            &[col5.clone(), col15.clone()],
+            &[col5.clone(), col15_cond.clone()],
+        );
+        assert_eq!(diff.to_remove, vec![col15]);
+        assert_eq!(diff.to_add, vec![col15_cond]);
+
+        let moved = bp(12, Some(5), 1, None);
+        let newcomer = bp(10, Some(5), 3, None);
+        let diff = DebugSessionTracker::compute_breakpoint_diff(
+            std::slice::from_ref(&col5),
+            &[newcomer.clone(), moved.clone()],
+        );
+        assert_eq!(diff.to_remove, vec![col5]);
+        assert_eq!(diff.to_add, vec![newcomer, moved]);
+    }
+
+    #[test]
+    fn test_track_breakpoints_with_source_diffs_against_resolved_path() {
+        let tracker = test_tracker();
+        let bp10 = breakpoint_at(10, None);
+        let bp20 = breakpoint_at(20, None);
+
+        tracker.track_breakpoints_with_source("/real/main.rs", None, vec![bp10.clone()]);
+
+        let diff = tracker.track_breakpoints_with_source(
+            "/symlink/main.rs",
+            Some("/real/main.rs"),
+            vec![bp10.clone(), bp20.clone()],
+        );
+        assert_eq!(diff.to_add, vec![bp20.clone()]);
+        assert!(diff.to_remove.is_empty());
+
+        let diff2 = tracker.track_breakpoints_with_source(
+            "/other_link/main.rs",
+            Some("/real/main.rs"),
+            vec![bp20.clone()],
+        );
+        assert!(diff2.to_add.is_empty());
+        assert_eq!(diff2.to_remove, vec![bp10.clone()]);
+
+        // Do not follow an alias chained off `resolved_source_path`: `/a -> /b`
+        // leaves `/b` untouched when `/c` later resolves to `/a`.
+        let chained = test_tracker();
+        chained.track_breakpoints_with_source("/a", Some("/b"), vec![bp10.clone()]);
+        let diff_new = chained.track_breakpoints_with_source("/c", Some("/a"), vec![bp20.clone()]);
+        assert_eq!(diff_new.to_add, vec![bp20]);
+        assert!(
+            diff_new.to_remove.is_empty(),
+            "must not emit removal for /b's breakpoint when writing /a"
+        );
+        assert_eq!(chained.get_breakpoints("/b"), vec![bp10]);
     }
 }

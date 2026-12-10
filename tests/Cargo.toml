@@ -218,8 +218,8 @@ path = "e2e/variable_inspection.rs"
 required-features = ["e2e-tests"]
 
 [dependencies]
-anyhow = "1.0.104"
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 dapper_config = { path = "../dapper_config" }
 dapper_dap_protocol = { path = "../dapper_dap_protocol" }
 dapper_mcp_server = { path = "../dapper_mcp_server" }

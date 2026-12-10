@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 dapper_access = { path = "../dapper_access" }
 dapper_config = { path = "../dapper_config" }
 dapper_dap_protocol = { path = "../dapper_dap_protocol" }

@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 bon = "3.10.3"
 chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
 dapper_access = { path = "../dapper_access" }

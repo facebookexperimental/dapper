@@ -505,7 +505,8 @@ impl ExecutionState {
                 stopped_threads.remove(&thread_id);
                 if *remainder_status == RemainderStatus::Stopped {
                     running_threads.insert(thread_id);
-                } else if stopped_threads.is_empty()
+                }
+                if (*remainder_status == RemainderStatus::Running && stopped_threads.is_empty())
                     || stop_info
                         .as_ref()
                         .is_some_and(|info| info.thread_id == Some(thread_id))
@@ -977,7 +978,7 @@ mod tests {
                 running_threads: HashSet::from([1.into()]),
                 stopped_threads: HashSet::new(),
                 remainder_status: RemainderStatus::Stopped,
-                stop_info: breakpoint_stop_info_for(Some(1.into())),
+                stop_info: None,
             }
         );
         assert!(!state.is_thread_stopped(1.into()));
@@ -1029,7 +1030,7 @@ mod tests {
                 running_threads: HashSet::from([1.into(), 2.into()]),
                 stopped_threads: HashSet::new(),
                 remainder_status: RemainderStatus::Stopped,
-                stop_info: breakpoint_stop_info_for(Some(1.into())),
+                stop_info: None,
             }
         );
         assert!(!state.is_thread_stopped(1.into()));

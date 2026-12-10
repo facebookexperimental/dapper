@@ -93,20 +93,31 @@ impl DapClient {
             .context("Failed to receive an event")
     }
 
+    pub fn read_event_timeout(&mut self, timeout: Duration) -> Result<Event, RecvTimeoutError> {
+        self.unread_events.recv_timeout(timeout)
+    }
+
     pub fn kill(&mut self) -> Result<()> {
-        if let Err(error) = self.child.kill()
-            && error.kind() == ErrorKind::InvalidInput
-        {
-            anyhow::bail!("Child process has already exited");
+        match self.child.kill() {
+            Ok(()) => {
+                self.child
+                    .wait()
+                    .context("Failed to wait for killed child process")?;
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                let _ = self.child.wait();
+                anyhow::bail!("Child process has already exited");
+            }
+            Err(error) => Err(error).context("Failed to kill child process"),
         }
-        Ok(())
     }
 }
 
 impl Drop for DapClient {
     fn drop(&mut self) {
-        // try to shutdown the dap process
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -129,7 +140,10 @@ fn read_messages(
                 eprintln!("Reached EOF on DAP stdout. Exiting loop.");
                 return;
             }
-            Err(e) => eprintln!("Failed to read message: {:?}", e),
+            Err(e) => {
+                eprintln!("Failed to read message: {:?}", e);
+                return;
+            }
         }
     }
 }
@@ -171,30 +185,48 @@ fn read_dap_message<R>(reader: &mut BufReader<R>) -> Result<Option<String>>
 where
     R: Read,
 {
-    let mut buf = vec![0u8; 100];
-    let nbytes = reader.read_until(b'\n', &mut buf)?;
-    // EOF
-    if nbytes == 0 {
-        return Ok(None);
+    let mut content_length: Option<usize> = None;
+    let mut line = String::new();
+    let mut saw_header = false;
+
+    loop {
+        line.clear();
+        let nbytes = reader.read_line(&mut line)?;
+        if nbytes == 0 {
+            if !saw_header {
+                return Ok(None);
+            }
+            anyhow::bail!("Unexpected EOF while reading DAP headers");
+        }
+        let Some(trimmed) = line.strip_suffix("\r\n") else {
+            anyhow::bail!("DAP header line missing \\r\\n terminator: {line:?}");
+        };
+        if trimmed.is_empty() {
+            break;
+        }
+        saw_header = true;
+        let Some((name, value)) = trimmed.split_once(':') else {
+            anyhow::bail!("Malformed DAP header line: {trimmed:?}");
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let parsed: usize = value
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid Content-Length header: {value:?}"))?;
+            content_length = Some(parsed);
+        }
     }
 
-    let header = String::from_utf8_lossy(&buf).to_string();
-    reader.read_until(b'\n', &mut buf)?;
-
-    let header = header
-        .trim_matches(char::from(0))
-        .strip_prefix("Content-Length:")
-        .ok_or_else(|| anyhow!("Incorrect base protocol"))?;
-    let len: usize = header.trim().parse()?;
-
-    let mut res = vec![0u8; len];
-    reader.read_exact(&mut res)?;
-    let res = String::from_utf8_lossy(&res).to_string();
-    Ok(Some(res))
+    let len = content_length.ok_or_else(|| anyhow!("Missing Content-Length header"))?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    String::from_utf8(body)
+        .context("DAP message body is not valid UTF-8")
+        .map(Some)
 }
 
 fn to_base_protocol(content: String) -> Result<String> {
-    let mut ret = format!("Content-Length: {:?}\r\n\r\n", content.len());
+    let mut ret = format!("Content-Length: {}\r\n\r\n", content.len());
     ret.push_str(&content);
     Ok(ret)
 }
@@ -291,5 +323,47 @@ mod tests {
         let result = read_dap_message::<Cursor<Vec<u8>>>(&mut buffer);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_read_dap_message_multi_header_and_eof() -> anyhow::Result<()> {
+        let first = json!({"event": "initialized", "seq": 1, "type": "event"}).to_string();
+        let second = json!({"event": "stopped", "seq": 2, "type": "event"}).to_string();
+        let stream = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\
+             Content-Length: {}\r\n\r\n{first}\
+             content-length: {}\r\n\
+             Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{second}",
+            first.len(),
+            second.len(),
+        );
+        let mut buffer = BufReader::new(Cursor::new(stream.into_bytes()));
+
+        assert_eq!(
+            read_dap_message(&mut buffer)?.as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            read_dap_message(&mut buffer)?.as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(read_dap_message(&mut buffer)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_dap_message_rejects_malformed_headers() {
+        for invalid in [
+            "Content-Type: application/vscode-jsonrpc\r\n\r\n{}",
+            "Content-Length: 2\n\n{}",
+            "Content-Length: 2\r\n",
+            "NotAHeader\r\n\r\n{}",
+        ] {
+            let mut buffer = BufReader::new(Cursor::new(invalid.as_bytes().to_vec()));
+            assert!(
+                read_dap_message(&mut buffer).is_err(),
+                "expected error for malformed headers: {invalid:?}"
+            );
+        }
     }
 }

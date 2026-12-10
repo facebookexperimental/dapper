@@ -327,23 +327,23 @@ impl DapClient {
     }
 
     pub fn wait_for_event(&mut self, event_name: &str) -> Result<Event> {
-        self.wait_for_event_timeout(event_name, Duration::from_secs(60))
+        self.wait_for_event_timeout(event_name, DEFAULT_TIMEOUT)
     }
 
     pub fn wait_for_event_timeout(&mut self, event_name: &str, timeout: Duration) -> Result<Event> {
-        let start = std::time::Instant::now();
+        let deadline = Instant::now() + timeout;
+        let awaited = format!("event '{event_name}'");
         loop {
-            if start.elapsed() > timeout {
-                anyhow::bail!(
-                    "Timed out after {:?} waiting for event '{}'",
-                    timeout,
-                    event_name
-                );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(receive_error(RecvTimeoutError::Timeout, timeout, &awaited));
             }
-            match self.read_event() {
-                Ok(event) if event.event == event_name => return Ok(event),
-                Ok(_) => {}
-                Err(_) => thread::sleep(Duration::from_millis(50)),
+            let event = self
+                .inner_client
+                .read_event_timeout(remaining)
+                .map_err(|error| receive_error(error, timeout, &awaited))?;
+            if event.event == event_name {
+                return Ok(event);
             }
         }
     }
@@ -697,6 +697,8 @@ pub(crate) fn dapper_executable() -> Result<DapperExecutable> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use serde_json::Value;
     use serde_json::json;
@@ -898,5 +900,60 @@ mod tests {
             ["dapper", "proxy"],
             "the host's subcommand comes before Dapper's own"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_event_timeout_times_out_on_silent_channel() {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("60");
+        let mut client = client_running(sleep);
+
+        let start = Instant::now();
+        let error = client
+            .wait_for_event_timeout("stopped", Duration::from_millis(50))
+            .expect_err("a silent proxy should time out");
+
+        assert_eq!(
+            error.to_string(),
+            "timed out after 50ms waiting for event 'stopped'"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout should fire promptly rather than hang"
+        );
+    }
+
+    #[test]
+    fn wait_for_event_timeout_fails_immediately_on_disconnected_channel() {
+        let mut client = client_replaying(&[]);
+
+        let start = Instant::now();
+        let error = client
+            .wait_for_event_timeout("stopped", Duration::from_secs(60))
+            .expect_err("a closed stdout should fail immediately");
+
+        assert_eq!(
+            error.to_string(),
+            "dapper closed stdout before event 'stopped'"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "disconnect should not wait for the 60s timeout"
+        );
+    }
+
+    #[test]
+    fn wait_for_event_timeout_skips_unrelated_events() {
+        let mut client = client_replaying(&[
+            json!({"type": "event", "seq": 1, "event": "output"}),
+            json!({"type": "event", "seq": 2, "event": "stopped"}),
+        ]);
+
+        let event = client
+            .wait_for_event_timeout("stopped", Duration::from_secs(5))
+            .expect("the matching event should arrive");
+
+        assert_eq!(event.event, "stopped");
     }
 }

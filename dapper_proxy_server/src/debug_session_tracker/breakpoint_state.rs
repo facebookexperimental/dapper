@@ -344,20 +344,27 @@ pub(crate) fn breakpoints_with_fallback(
         .enumerate()
         .filter_map(|(i, bp)| {
             let spec = request_specs.get(i);
-            let line = bp.line.or_else(|| spec.map(|s| s.line));
+            let line = bp
+                .line
+                .filter(|&line| line >= 0)
+                .or_else(|| spec.map(|s| s.line).filter(|&line| line >= 0));
             let Some(line) = line else {
                 tracing::warn!(
                     index = i,
-                    "Breakpoint response missing line and no matching request spec"
+                    "Breakpoint response missing valid line and no matching request spec"
                 );
                 return None;
             };
+            let column = bp
+                .column
+                .filter(|&col| col >= 0)
+                .or_else(|| spec.and_then(|s| s.column).filter(|&col| col >= 0));
             Some(BreakpointInfo {
                 line,
                 verified: bp.verified,
                 id: bp.id,
                 message: bp.message.clone(),
-                column: bp.column.or_else(|| spec.and_then(|s| s.column)),
+                column,
                 condition: spec.and_then(|s| s.condition.clone()),
                 hit_condition: spec.and_then(|s| s.hit_condition.clone()),
                 log_message: spec.and_then(|s| s.log_message.clone()),
@@ -1598,5 +1605,58 @@ mod tests {
         assert_eq!(state.get_breakpoints("/p").len(), 2);
         assert_eq!(state.get_breakpoints("/p")[0].line, 25);
         assert_eq!(state.get_breakpoints("/q").len(), 1);
+    }
+
+    #[test]
+    fn test_breakpoints_with_fallback_guards_negative_coordinates() {
+        let specs = [
+            SourceBreakpoint {
+                line: 10,
+                column: Some(4),
+                ..Default::default()
+            },
+            SourceBreakpoint {
+                line: -5,
+                column: Some(-2),
+                ..Default::default()
+            },
+            SourceBreakpoint {
+                line: 0,
+                column: Some(0),
+                ..Default::default()
+            },
+        ];
+        let response_bps = [
+            Breakpoint {
+                id: Some(BreakpointId(1)),
+                verified: true,
+                line: Some(-1),
+                column: Some(-3),
+                ..Default::default()
+            },
+            Breakpoint {
+                id: Some(BreakpointId(2)),
+                verified: true,
+                line: Some(-1),
+                column: Some(-1),
+                ..Default::default()
+            },
+            Breakpoint {
+                id: Some(BreakpointId(3)),
+                verified: true,
+                line: Some(0),
+                column: Some(0),
+                ..Default::default()
+            },
+        ];
+
+        let resolved = breakpoints_with_fallback(&response_bps, &specs);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].id, Some(BreakpointId(1)));
+        assert_eq!(resolved[0].line, 10);
+        assert_eq!(resolved[0].column, Some(4));
+        assert_eq!(resolved[1].id, Some(BreakpointId(3)));
+        assert_eq!(resolved[1].line, 0);
+        assert_eq!(resolved[1].column, Some(0));
     }
 }

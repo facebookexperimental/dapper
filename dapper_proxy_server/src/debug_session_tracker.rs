@@ -149,8 +149,22 @@ impl DebugSessionTracker {
                 // As the 2nd clients already track the breakpoints they created explicitly in
                 // their set breakpoints function.
                 RequestCommand::SetBreakpoints(bp_args) if client_type == ClientType::Main => {
-                    if let Some(source_path) = &bp_args.source.path {
-                        let specs = bp_args.breakpoints.as_deref().unwrap_or_default().to_vec();
+                    if let Some(source_path) =
+                        bp_args.source.path.as_deref().filter(|p| !p.is_empty())
+                    {
+                        let specs = if let Some(breakpoints) = &bp_args.breakpoints {
+                            breakpoints.clone()
+                        } else if let Some(lines) = &bp_args.lines {
+                            lines
+                                .iter()
+                                .map(|&line| SourceBreakpoint {
+                                    line,
+                                    ..Default::default()
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         self.track_breakpoint_request(request.seq, source_path, specs);
                     }
                 }
@@ -2127,5 +2141,84 @@ mod tests {
             root_info.session_type, None,
             "with no type and no spawned adapter the debugger stays unnamed"
         );
+    }
+
+    #[test]
+    fn test_track_set_breakpoints_falls_back_to_lines_and_skips_empty_source_path() {
+        let tracker = test_tracker();
+
+        let empty_req = Request {
+            seq: Seq(40),
+            command: RequestCommand::SetBreakpoints(SetBreakpointsArguments {
+                source: DapSource {
+                    path: Some(String::new()),
+                    ..Default::default()
+                },
+                breakpoints: Some(vec![SourceBreakpoint {
+                    line: 5,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        };
+        tracker.track_message_from_client(&Message::Request(empty_req), ClientType::Main);
+        tracker.track_message_to_client(&Message::Response(Response {
+            seq: Seq(100),
+            request_seq: Seq(40),
+            success: true,
+            message: None,
+            body: ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
+                breakpoints: vec![DapBreakpoint {
+                    id: Some(1.into()),
+                    verified: true,
+                    line: Some(5),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }));
+        assert!(tracker.get_breakpoints("").is_empty());
+
+        let lines_req = Request {
+            seq: Seq(41),
+            command: RequestCommand::SetBreakpoints(SetBreakpointsArguments {
+                source: DapSource {
+                    path: Some("/legacy.rs".to_owned()),
+                    ..Default::default()
+                },
+                breakpoints: None,
+                lines: Some(vec![10, 20]),
+                ..Default::default()
+            }),
+        };
+        tracker.track_message_from_client(&Message::Request(lines_req), ClientType::Main);
+        tracker.track_message_to_client(&Message::Response(Response {
+            seq: Seq(101),
+            request_seq: Seq(41),
+            success: true,
+            message: None,
+            body: ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
+                breakpoints: vec![
+                    DapBreakpoint {
+                        id: Some(2.into()),
+                        verified: true,
+                        line: None,
+                        ..Default::default()
+                    },
+                    DapBreakpoint {
+                        id: Some(3.into()),
+                        verified: true,
+                        line: None,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        }));
+
+        let bps = tracker.get_breakpoints("/legacy.rs");
+        assert_eq!(bps.len(), 2);
+        assert_eq!(bps[0].line, 10);
+        assert_eq!(bps[1].line, 20);
     }
 }

@@ -113,9 +113,26 @@ impl BreakpointState {
             // Dropped even if another source aliases it: a surviving direct
             // entry would shadow this source's alias in `get_breakpoints`.
             self.breakpoints.remove(requested);
+            self.path_aliases.retain(|alias, target| {
+                if target == requested {
+                    if alias == &key {
+                        return false;
+                    }
+                    *target = key.clone();
+                }
+                true
+            });
         }
         if breakpoints.is_empty() {
-            self.remove_unless_aliased(&key);
+            if requested == key {
+                self.breakpoints.remove(&key);
+                self.path_aliases.retain(|_, target| target != &key);
+            } else {
+                self.remove_unless_aliased(&key);
+                if !self.breakpoints.contains_key(&key) {
+                    self.path_aliases.retain(|_, target| target != &key);
+                }
+            }
         } else {
             if key != requested {
                 self.record_path_alias(requested, &key);
@@ -153,6 +170,17 @@ impl BreakpointState {
     fn record_path_alias(&mut self, original_path: &str, resolved_path: &str) {
         self.path_aliases
             .insert(original_path.to_string(), resolved_path.to_string());
+    }
+
+    fn resolve_alias<'a>(&'a self, path: &'a str) -> &'a str {
+        if self.breakpoints.contains_key(path) {
+            path
+        } else {
+            self.path_aliases
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or(path)
+        }
     }
 
     fn event_column(bp_id: BreakpointId, column: Option<i64>) -> Option<i64> {
@@ -217,6 +245,12 @@ impl BreakpointState {
 
         match reason {
             BreakpointEventReason::Changed => {
+                let target_path = bp
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| self.resolve_alias(p).to_owned());
                 let Some((file_path, breakpoints, pos)) = self.find_by_id(bp_id) else {
                     tracing::debug!(
                         bp_id = ?bp_id,
@@ -226,14 +260,11 @@ impl BreakpointState {
                 };
                 Self::apply_changed_fields(&mut breakpoints[pos], bp_id, bp);
 
-                if let Some(new_path) = bp.source.as_ref().and_then(|s| s.path.as_deref())
+                if let Some(new_path) = target_path
                     && new_path != file_path
                 {
                     let moved = breakpoints.remove(pos);
-                    self.breakpoints
-                        .entry(new_path.to_string())
-                        .or_default()
-                        .push(moved);
+                    self.breakpoints.entry(new_path).or_default().push(moved);
                     self.prune_empty_sources();
                 }
             }
@@ -244,8 +275,12 @@ impl BreakpointState {
                 self.prune_empty_sources();
             }
             BreakpointEventReason::New => {
-                let source_path = bp.source.as_ref().and_then(|s| s.path.as_deref());
-                let Some(source_path) = source_path else {
+                let Some(source_path) = bp
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref())
+                    .filter(|p| !p.is_empty())
+                else {
                     tracing::warn!(
                         bp_id = ?bp_id,
                         "Ignoring new breakpoint event with no source path"
@@ -274,6 +309,7 @@ impl BreakpointState {
                     );
                     return;
                 }
+                let target_path = self.resolve_alias(source_path).to_owned();
                 let info = BreakpointInfo {
                     line,
                     verified: bp.verified,
@@ -284,10 +320,7 @@ impl BreakpointState {
                     log_message: None,
                     ..Default::default()
                 };
-                self.breakpoints
-                    .entry(source_path.to_string())
-                    .or_default()
-                    .push(info);
+                self.breakpoints.entry(target_path).or_default().push(info);
             }
             _ => {
                 tracing::debug!(
@@ -1356,5 +1389,214 @@ mod tests {
             bps[0].line, 10,
             "direct match should take priority over alias"
         );
+    }
+
+    #[test]
+    fn test_clearing_canonical_source_removes_entry_and_prunes_aliases() {
+        let mut state = BreakpointState::new();
+        state.replace_source(
+            "/symlink.rs",
+            Some("/real.rs"),
+            vec![resolved_breakpoint(10)],
+        );
+        state.replace_source("/real.rs", None, vec![]);
+
+        assert!(state.breakpoints.is_empty());
+        assert!(state.path_aliases.is_empty());
+        assert!(state.get_breakpoints("/real.rs").is_empty());
+        assert!(state.get_breakpoints("/symlink.rs").is_empty());
+    }
+
+    #[test]
+    fn test_replace_source_retargets_existing_aliases_on_move() {
+        let mut state = BreakpointState::new();
+        state.replace_source("/alias.rs", Some("/mid.rs"), vec![resolved_breakpoint(10)]);
+        state.replace_source("/mid.rs", Some("/final.rs"), vec![resolved_breakpoint(20)]);
+
+        assert_eq!(state.breakpoints.keys().collect::<Vec<_>>(), ["/final.rs"]);
+        assert_eq!(
+            state.path_aliases.get("/alias.rs").map(String::as_str),
+            Some("/final.rs")
+        );
+        assert_eq!(
+            state.path_aliases.get("/mid.rs").map(String::as_str),
+            Some("/final.rs")
+        );
+        assert_eq!(state.get_breakpoints("/alias.rs")[0].line, 20);
+        assert_eq!(state.get_breakpoints("/mid.rs")[0].line, 20);
+        assert_eq!(state.get_breakpoints("/final.rs")[0].line, 20);
+
+        state.replace_source(
+            "/final.rs",
+            Some("/alias.rs"),
+            vec![resolved_breakpoint(30)],
+        );
+        assert_eq!(state.breakpoints.keys().collect::<Vec<_>>(), ["/alias.rs"]);
+        assert!(!state.path_aliases.contains_key("/alias.rs"));
+        assert_eq!(
+            state.path_aliases.get("/mid.rs").map(String::as_str),
+            Some("/alias.rs")
+        );
+        assert_eq!(
+            state.path_aliases.get("/final.rs").map(String::as_str),
+            Some("/alias.rs")
+        );
+        assert_eq!(state.get_breakpoints("/mid.rs")[0].line, 30);
+    }
+
+    #[test]
+    fn test_apply_breakpoint_event_rejects_empty_path() {
+        let mut state = BreakpointState::new();
+        state.apply_breakpoint_event(
+            &BreakpointEventReason::New,
+            &Breakpoint {
+                id: Some(BreakpointId(1)),
+                verified: true,
+                line: Some(10),
+                source: Some(Source {
+                    path: Some(String::new()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(state.breakpoints.is_empty());
+
+        state.update_breakpoints(
+            "/real.rs",
+            vec![BreakpointInfo {
+                line: 10,
+                verified: false,
+                id: Some(BreakpointId(2)),
+                ..Default::default()
+            }],
+        );
+        state.apply_breakpoint_event(
+            &BreakpointEventReason::Changed,
+            &Breakpoint {
+                id: Some(BreakpointId(2)),
+                verified: true,
+                line: Some(12),
+                source: Some(Source {
+                    path: Some(String::new()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(!state.breakpoints.contains_key(""));
+        let bps = state.get_breakpoints("/real.rs");
+        assert_eq!(bps.len(), 1);
+        assert_eq!(bps[0].line, 12);
+        assert!(bps[0].verified);
+    }
+
+    #[test]
+    fn test_apply_breakpoint_event_resolves_path_through_aliases() {
+        let mut state = BreakpointState::new();
+        state.replace_source(
+            "/symlink.rs",
+            Some("/real.rs"),
+            vec![BreakpointInfo {
+                line: 10,
+                verified: true,
+                id: Some(BreakpointId(1)),
+                ..Default::default()
+            }],
+        );
+
+        state.apply_breakpoint_event(
+            &BreakpointEventReason::New,
+            &Breakpoint {
+                id: Some(BreakpointId(2)),
+                verified: true,
+                line: Some(20),
+                source: Some(Source {
+                    path: Some("/symlink.rs".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.breakpoints.keys().collect::<Vec<_>>(), ["/real.rs"]);
+        assert_eq!(state.get_breakpoints("/real.rs").len(), 2);
+        assert_eq!(state.get_breakpoints("/symlink.rs").len(), 2);
+
+        state.apply_breakpoint_event(
+            &BreakpointEventReason::Changed,
+            &Breakpoint {
+                id: Some(BreakpointId(1)),
+                verified: true,
+                line: Some(15),
+                source: Some(Source {
+                    path: Some("/symlink.rs".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.breakpoints.keys().collect::<Vec<_>>(), ["/real.rs"]);
+        assert_eq!(state.get_breakpoints("/real.rs")[0].line, 15);
+    }
+
+    #[test]
+    fn test_apply_breakpoint_event_prefers_direct_entry_over_alias() {
+        let mut state = BreakpointState::new();
+        state.replace_source(
+            "/p",
+            Some("/q"),
+            vec![BreakpointInfo {
+                line: 10,
+                verified: true,
+                id: Some(BreakpointId(1)),
+                ..Default::default()
+            }],
+        );
+        state.replace_source(
+            "/x",
+            Some("/p"),
+            vec![BreakpointInfo {
+                line: 20,
+                verified: true,
+                id: Some(BreakpointId(2)),
+                ..Default::default()
+            }],
+        );
+
+        // `/p` has both a direct entry and an alias to `/q`; direct entry wins.
+        state.apply_breakpoint_event(
+            &BreakpointEventReason::New,
+            &Breakpoint {
+                id: Some(BreakpointId(3)),
+                verified: true,
+                line: Some(30),
+                source: Some(Source {
+                    path: Some("/p".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.get_breakpoints("/p").len(), 2);
+        assert_eq!(state.get_breakpoints("/x").len(), 2);
+        assert_eq!(state.get_breakpoints("/q").len(), 1);
+
+        // A Changed event for id 2 reporting `/p` must keep it in `/p`.
+        state.apply_breakpoint_event(
+            &BreakpointEventReason::Changed,
+            &Breakpoint {
+                id: Some(BreakpointId(2)),
+                verified: true,
+                line: Some(25),
+                source: Some(Source {
+                    path: Some("/p".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.get_breakpoints("/p").len(), 2);
+        assert_eq!(state.get_breakpoints("/p")[0].line, 25);
+        assert_eq!(state.get_breakpoints("/q").len(), 1);
     }
 }

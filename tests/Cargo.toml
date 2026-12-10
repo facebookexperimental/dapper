@@ -233,7 +233,7 @@ tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
 
 [dev-dependencies]
 dapper_access = { path = "../dapper_access" }
-regex = "1.13.1"
+regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 
 [features]

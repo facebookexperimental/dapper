@@ -2473,6 +2473,109 @@ async fn test_custom_message_retains_explicit_null_arguments_and_body() {
     assert_eq!(parsed_val.get("body"), Some(&serde_json::Value::Null));
 }
 
+#[test]
+fn test_void_responses_accept_empty_object_body_and_preserve_non_empty_in_unknown() {
+    let void_cases = [
+        ("cancel", ResponseBody::Cancel),
+        ("configurationDone", ResponseBody::ConfigurationDone),
+        ("launch", ResponseBody::Launch),
+        ("attach", ResponseBody::Attach),
+        ("restart", ResponseBody::Restart),
+        ("disconnect", ResponseBody::Disconnect),
+        ("terminate", ResponseBody::Terminate),
+        ("next", ResponseBody::Next),
+        ("stepIn", ResponseBody::StepIn),
+        ("stepOut", ResponseBody::StepOut),
+        ("stepBack", ResponseBody::StepBack),
+        ("reverseContinue", ResponseBody::ReverseContinue),
+        ("restartFrame", ResponseBody::RestartFrame),
+        ("goto", ResponseBody::Goto),
+        ("pause", ResponseBody::Pause),
+        ("terminateThreads", ResponseBody::TerminateThreads),
+        ("startDebugging", ResponseBody::StartDebugging),
+    ];
+
+    for (cmd, expected) in void_cases {
+        for raw in [
+            json!({
+                "seq": 1, "type": "response", "request_seq": 1, "success": true,
+                "command": cmd, "body": {}
+            }),
+            json!({
+                "seq": 1, "type": "response", "request_seq": 1, "success": true,
+                "command": cmd, "body": null
+            }),
+            json!({
+                "seq": 1, "type": "response", "request_seq": 1, "success": true,
+                "command": cmd
+            }),
+        ] {
+            let Message::Response(resp) = parse_message(raw) else {
+                panic!("Expected Response for {cmd}");
+            };
+            assert_eq!(resp.body, expected, "command={cmd}");
+        }
+
+        let Message::Response(err_resp) = parse_message(json!({
+            "seq": 2, "type": "response", "request_seq": 1, "success": false,
+            "command": cmd,
+            "body": { "error": { "id": 1, "format": "boom" } }
+        })) else {
+            panic!("Expected Response for failed {cmd}");
+        };
+        assert!(
+            matches!(err_resp.body, ResponseBody::Unknown(_)),
+            "non-empty error body on {cmd} must stay in Unknown to preserve error details"
+        );
+        assert_eq!(err_resp.error_message(), "boom");
+    }
+}
+
+#[test]
+fn test_continue_response_accepts_omitted_and_null_body() {
+    for raw in [
+        json!({
+            "seq": 10, "type": "response", "request_seq": 5, "success": true,
+            "command": "continue"
+        }),
+        json!({
+            "seq": 10, "type": "response", "request_seq": 5, "success": true,
+            "command": "continue", "body": null
+        }),
+        json!({
+            "seq": 10, "type": "response", "request_seq": 5, "success": true,
+            "command": "continue", "body": {}
+        }),
+    ] {
+        let Message::Response(resp) = parse_message(raw) else {
+            panic!("Expected Response");
+        };
+        assert_eq!(
+            resp.body,
+            ResponseBody::Continue(ContinueResponseBody::default())
+        );
+    }
+
+    let Message::Response(bad_resp) = parse_message(json!({
+        "seq": 10, "type": "response", "request_seq": 5, "success": true,
+        "command": "continue", "body": { "allThreadsContinued": "not-a-bool" }
+    })) else {
+        panic!("Expected Response");
+    };
+    assert!(matches!(bad_resp.body, ResponseBody::Unknown(_)));
+
+    let Message::Response(bad_read_mem) = parse_message(json!({
+        "seq": 11, "type": "response", "request_seq": 6, "success": true,
+        "command": "readMemory", "body": {}
+    })) else {
+        panic!("Expected Response");
+    };
+    assert!(
+        matches!(bad_read_mem.body, ResponseBody::Unknown(_)),
+        "empty object on Option-payload command with required fields must stay in Unknown"
+    );
+}
+
 // -- i64_from_value tests --
 
 #[test]

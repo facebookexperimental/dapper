@@ -416,4 +416,27 @@ impl ResponseBody {
                 | Self::Locations(None)
         )
     }
+
+    pub(crate) fn normalize_empty_body(self) -> Self {
+        let Self::Unknown(ref u) = self else {
+            return self;
+        };
+        if u.command == "continue" && u.body.is_none() {
+            return Self::Continue(ContinueResponseBody::default());
+        }
+        let body_is_empty = match &u.body {
+            None => true,
+            Some(Value::Object(map)) => map.is_empty(),
+            Some(_) => false,
+        };
+        if !body_is_empty {
+            return self;
+        }
+        // Only promote unit void variants: Option-payload variants such as
+        // `ReadMemory(Option<...>)` must not turn a malformed `{}` into `None`.
+        match serde_json::from_value::<Self>(serde_json::json!({ "command": u.command })) {
+            Ok(parsed) if !matches!(parsed, Self::Unknown(_)) && !parsed.has_empty_body() => parsed,
+            _ => self,
+        }
+    }
 }

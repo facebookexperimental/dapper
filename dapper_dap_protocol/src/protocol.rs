@@ -10,6 +10,7 @@ use derive_more::From;
 use derive_more::TryInto;
 use indexmap::IndexMap;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use serde_json::Map;
@@ -95,18 +96,39 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Response {
-    #[serde(default)]
     pub seq: Seq,
-    #[serde(rename = "request_seq")]
     pub request_seq: Seq,
     pub success: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(flatten)]
     pub body: ResponseBody,
+}
+
+impl<'de> Deserialize<'de> for Response {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireResponse {
+            #[serde(default)]
+            seq: Seq,
+            #[serde(rename = "request_seq")]
+            request_seq: Seq,
+            success: bool,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(flatten)]
+            body: ResponseBody,
+        }
+        let wire = WireResponse::deserialize(deserializer)?;
+        Ok(Self {
+            seq: wire.seq,
+            request_seq: wire.request_seq,
+            success: wire.success,
+            message: wire.message,
+            body: wire.body.normalize_empty_body(),
+        })
+    }
 }
 
 impl Serialize for Response {

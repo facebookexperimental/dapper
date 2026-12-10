@@ -240,7 +240,12 @@ impl ExecutionState {
 
     pub(super) fn track_request(&mut self, request: &Request) {
         match &request.command {
-            RequestCommand::Launch(_) | RequestCommand::Attach(_) => self.set_all_running(),
+            RequestCommand::Launch(_) | RequestCommand::Attach(_) => {
+                self.pending_execution_requests.clear();
+                self.pending_restart_seq = None;
+                self.stopped_during_restart = false;
+                self.set_all_running();
+            }
             RequestCommand::Restart(_) => {
                 self.pending_restart_seq = Some(request.seq);
                 self.stopped_during_restart = false;
@@ -294,6 +299,29 @@ impl ExecutionState {
         response: &Response,
         capabilities: Option<&Capabilities>,
     ) {
+        // Check pending restart by request_seq before matching ResponseBody: failed,
+        // error-body, or oversized restart responses parse as ResponseBody::Unknown,
+        // and unmatched restart responses must not clobber a newer pending restart.
+        if self.pending_restart_seq == Some(response.request_seq) {
+            if response.success {
+                if !self.stopped_during_restart {
+                    self.set_all_running();
+                }
+                self.pending_execution_requests.clear();
+            }
+            tracing::debug!(
+                command = %response.command_name(),
+                success = response.success,
+                stopped_during_restart = self.stopped_during_restart,
+                state = ?self.current,
+                "Execution state after restart response"
+            );
+            self.pending_restart_seq = None;
+            self.stopped_during_restart = false;
+            tracing::trace!(state = ?self, "Execution state changed");
+            return;
+        }
+
         // Not inside the match arms: a failed response's error body parses as
         // `ResponseBody::Unknown`, and its pending entry must still be dropped.
         let pending = self
@@ -350,23 +378,6 @@ impl ExecutionState {
                         "Execution state changed from response"
                     );
                 }
-            }
-            ResponseBody::Restart => {
-                if response.success {
-                    if !self.stopped_during_restart {
-                        self.set_all_running();
-                    }
-                    self.pending_execution_requests.clear();
-                }
-                tracing::debug!(
-                    command = "restart",
-                    success = response.success,
-                    stopped_during_restart = self.stopped_during_restart,
-                    state = ?self.current,
-                    "Execution state after restart response"
-                );
-                self.pending_restart_seq = None;
-                self.stopped_during_restart = false;
             }
             _ => return,
         }
@@ -2452,5 +2463,138 @@ mod tests {
         track_to(&inner, &no_tid_stop);
         assert!(es(&inner).is_all_running());
         assert_eq!(version(&inner), v_live);
+    }
+
+    #[test]
+    fn test_failed_restart_with_error_body_clears_pending_restart() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(20),
+                command: RequestCommand::Restart(None),
+            }),
+        );
+        let failed_restart: Response = serde_json::from_value(serde_json::json!({
+            "request_seq": 20,
+            "success": false,
+            "command": "restart",
+            "body": { "error": { "id": 1, "format": "restart failed" } },
+        }))
+        .expect("should parse failed restart response");
+        assert!(matches!(failed_restart.body, ResponseBody::Unknown(_)));
+        track_to(&inner, &Message::Response(failed_restart));
+
+        assert_eq!(es(&inner).pending_restart_seq, None);
+        assert!(!es(&inner).stopped_during_restart);
+        assert!(es(&inner).is_all_stopped());
+
+        track_to(&inner, &stopped(StoppedReason::Step, 1, true));
+        assert!(!es(&inner).stopped_during_restart);
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(21),
+                command: RequestCommand::Restart(None),
+            }),
+        );
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 201.into(),
+                request_seq: Seq(21),
+                success: true,
+                message: None,
+                body: ResponseBody::Restart,
+            }),
+        );
+        assert!(es(&inner).is_all_running());
+    }
+
+    #[test]
+    fn test_stale_restart_response_does_not_clobber_newer_restart() {
+        let inner = make_test_inner();
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(1),
+                command: RequestCommand::Launch(LaunchRequestArguments::default()),
+            }),
+        );
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(20),
+                command: RequestCommand::Restart(None),
+            }),
+        );
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(21),
+                command: RequestCommand::Restart(None),
+            }),
+        );
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, true));
+
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 200.into(),
+                request_seq: Seq(20),
+                success: true,
+                message: None,
+                body: ResponseBody::Restart,
+            }),
+        );
+        assert_eq!(es(&inner).pending_restart_seq, Some(Seq(21)));
+        assert!(es(&inner).stopped_during_restart);
+        assert!(es(&inner).is_all_stopped());
+
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 201.into(),
+                request_seq: Seq(21),
+                success: true,
+                message: None,
+                body: ResponseBody::Restart,
+            }),
+        );
+        assert_eq!(es(&inner).pending_restart_seq, None);
+        assert!(es(&inner).is_all_stopped());
+    }
+
+    #[test]
+    fn test_launch_and_attach_clear_pending_execution_requests() {
+        use dapper_dap_protocol::requests::AttachRequestArguments;
+
+        let inner = make_test_inner();
+        track_from(&inner, &continue_request(10, 1));
+        assert!(!es(&inner).pending_execution_requests.is_empty());
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(11),
+                command: RequestCommand::Launch(LaunchRequestArguments::default()),
+            }),
+        );
+        assert!(es(&inner).pending_execution_requests.is_empty());
+
+        track_from(&inner, &continue_request(12, 1));
+        assert!(!es(&inner).pending_execution_requests.is_empty());
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(13),
+                command: RequestCommand::Attach(AttachRequestArguments::default()),
+            }),
+        );
+        assert!(es(&inner).pending_execution_requests.is_empty());
     }
 }

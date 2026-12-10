@@ -432,18 +432,28 @@ impl ExecutionState {
         !description.contains("signal 0") && !description.contains("signal sigstop")
     }
 
-    fn update_stop_info(stop_info: &mut Option<StopInfo>, stopped: &StoppedEventBody) {
+    fn update_stop_info(stop_info: &mut Option<StopInfo>, stopped: &StoppedEventBody) -> bool {
         if Self::is_valid_stopped_event(stopped) {
-            *stop_info = Some(StopInfo {
+            let new_info = Some(StopInfo {
                 thread_id: stopped.thread_id,
                 reason: stopped.reason.clone(),
                 description: stopped.description.clone(),
                 additional_information: stopped.text.clone(),
             });
+            let changed = *stop_info != new_info;
+            *stop_info = new_info;
+            return changed;
         }
+        false
     }
 
     fn mark_thread_stopped(&mut self, stopped: &StoppedEventBody) {
+        let Some(tid) = stopped.thread_id else {
+            tracing::warn!(
+                "Received stopped event without allThreadsStopped=true and without threadId"
+            );
+            return;
+        };
         match &mut self.current {
             ExecutionStatus::Live {
                 running_threads,
@@ -451,26 +461,26 @@ impl ExecutionState {
                 remainder_status,
                 stop_info,
             } => {
-                if let Some(tid) = stopped.thread_id {
-                    running_threads.remove(&tid);
-                    if *remainder_status == RemainderStatus::Running {
-                        stopped_threads.insert(tid);
-                    }
-                    Self::update_stop_info(stop_info, stopped);
-                } else {
-                    tracing::warn!(
-                        "Received stopped event without allThreadsStopped=true and without threadId"
-                    );
+                let removed_running = running_threads.remove(&tid);
+                let inserted_stopped =
+                    *remainder_status == RemainderStatus::Running && stopped_threads.insert(tid);
+                let updated_info = Self::update_stop_info(stop_info, stopped);
+                if removed_running || inserted_stopped || updated_info {
+                    self.version += 1;
                 }
             }
-            _ => {
-                // unreachable, but we ignore the error instead of calling
-                // unreachable!(), just in case someone do crazy things
-                // outside of spec. the state remains in the Unknown or Exited
-                // state so it's okay
+            ExecutionStatus::Unknown | ExecutionStatus::Exited => {
+                let mut stop_info = None;
+                Self::update_stop_info(&mut stop_info, stopped);
+                self.current = ExecutionStatus::Live {
+                    running_threads: HashSet::new(),
+                    stopped_threads: HashSet::from([tid]),
+                    remainder_status: RemainderStatus::Running,
+                    stop_info,
+                };
+                self.version += 1;
             }
         }
-        self.version += 1;
     }
 
     fn mark_thread_running(&mut self, thread_id: ThreadId) {
@@ -2339,5 +2349,108 @@ mod tests {
             v,
             "version should not change on output events"
         );
+    }
+
+    #[test]
+    fn test_partial_stop_from_unknown_transitions_to_live() {
+        let inner = make_test_inner();
+        let v0 = version(&inner);
+
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 7, false));
+
+        assert_eq!(
+            es(&inner).current,
+            ExecutionStatus::Live {
+                running_threads: HashSet::new(),
+                stopped_threads: HashSet::from([ThreadId(7)]),
+                remainder_status: RemainderStatus::Running,
+                stop_info: breakpoint_stop_info_for(Some(ThreadId(7))),
+            }
+        );
+        assert!(version(&inner) > v0);
+    }
+
+    #[test]
+    fn test_exited_restart_partial_stop_then_restart_response_stays_live() {
+        let inner = make_test_inner();
+        track_to(
+            &inner,
+            &Message::Event(Event {
+                seq: 100.into(),
+                event: EventKind::Exited(ExitedEventBody {
+                    exit_code: 0,
+                    ..Default::default()
+                }),
+            }),
+        );
+        assert_eq!(es(&inner).current, ExecutionStatus::Exited);
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(20),
+                command: RequestCommand::Restart(Some(RestartArguments::default())),
+            }),
+        );
+        track_to(&inner, &stopped(StoppedReason::Entry, 3, false));
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 200.into(),
+                request_seq: Seq(20),
+                success: true,
+                message: None,
+                body: ResponseBody::Restart,
+            }),
+        );
+
+        let state = es(&inner);
+        assert_eq!(
+            state.current,
+            ExecutionStatus::Live {
+                running_threads: HashSet::new(),
+                stopped_threads: HashSet::from([ThreadId(3)]),
+                remainder_status: RemainderStatus::Running,
+                stop_info: Some(StopInfo {
+                    thread_id: Some(ThreadId(3)),
+                    reason: StoppedReason::Entry,
+                    description: None,
+                    additional_information: None,
+                }),
+            }
+        );
+        assert!(state.is_thread_stopped(ThreadId(3)));
+        assert!(!state.is_thread_stopped(ThreadId(4)));
+    }
+
+    #[test]
+    fn test_partial_stop_without_thread_id_does_not_increment_version() {
+        let inner = make_test_inner();
+        let no_tid_stop = Message::Event(Event {
+            seq: 100.into(),
+            event: EventKind::Stopped(StoppedEventBody {
+                reason: StoppedReason::Breakpoint,
+                thread_id: None,
+                all_threads_stopped: Some(false),
+                ..Default::default()
+            }),
+        });
+
+        let v_unknown = version(&inner);
+        track_to(&inner, &no_tid_stop);
+        assert_eq!(es(&inner).current, ExecutionStatus::Unknown);
+        assert_eq!(version(&inner), v_unknown);
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(1),
+                command: RequestCommand::Launch(LaunchRequestArguments::default()),
+            }),
+        );
+        let v_live = version(&inner);
+        track_to(&inner, &no_tid_stop);
+        assert!(es(&inner).is_all_running());
+        assert_eq!(version(&inner), v_live);
     }
 }

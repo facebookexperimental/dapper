@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import cast
 
 
 REPOSITORY_ROOT: Path = Path(__file__).resolve().parent.parent
+E2E_TESTS_DIR: Path = REPOSITORY_ROOT / "tests" / "e2e"
 TEST_MANIFEST: Path = REPOSITORY_ROOT / "tests" / "Cargo.toml"
 DEBUGPY_FIXTURE: Path = REPOSITORY_ROOT / "tests" / "fixtures" / "python_example.py"
 LLDB_FIXTURE: Path = REPOSITORY_ROOT / "tests" / "fixtures" / "cpp_example.cpp"
@@ -70,6 +72,8 @@ class ResolvedProfiles:
 
 
 TEST_SPECS: tuple[TestSpec, ...] = (
+    TestSpec("access_policy", AdapterProfile.DEBUGPY),
+    TestSpec("access_policy", AdapterProfile.LLDB),
     TestSpec("breakpoint_lifecycle", AdapterProfile.DEBUGPY),
     TestSpec("breakpoint_lifecycle", AdapterProfile.LLDB),
     TestSpec("debug_cli_dap", AdapterProfile.DEBUGPY),
@@ -94,10 +98,13 @@ TEST_SPECS: tuple[TestSpec, ...] = (
     TestSpec("debug_cli_stop", AdapterProfile.LLDB),
     TestSpec("debug_cli_threads", AdapterProfile.DEBUGPY),
     TestSpec("debug_cli_threads", AdapterProfile.LLDB),
+    TestSpec("debug_cli_unverified_breakpoint", AdapterProfile.DEBUGPY),
     TestSpec("debug_cli_variable_inspection", AdapterProfile.DEBUGPY),
     TestSpec("debug_cli_variable_inspection", AdapterProfile.LLDB),
     TestSpec("error_recovery", AdapterProfile.DEBUGPY),
     TestSpec("error_recovery", AdapterProfile.LLDB),
+    TestSpec("headless_access_policy", AdapterProfile.FAKE),
+    TestSpec("headless_adapter_process", AdapterProfile.FAKE),
     TestSpec("headless_child_session", AdapterProfile.FAKE),
     TestSpec("help_topics", AdapterProfile.NONE),
     TestSpec("launch", AdapterProfile.DEBUGPY),
@@ -128,12 +135,30 @@ TEST_SPECS: tuple[TestSpec, ...] = (
     TestSpec("proxy_from_config", AdapterProfile.LLDB),
     TestSpec("proxy_response_filtering", AdapterProfile.DEBUGPY),
     TestSpec("proxy_response_filtering", AdapterProfile.LLDB),
+    TestSpec("request_timeout", AdapterProfile.DEBUGPY),
+    TestSpec("request_timeout", AdapterProfile.LLDB),
     TestSpec("session_scoping", AdapterProfile.DEBUGPY),
     TestSpec("session_scoping", AdapterProfile.LLDB),
     TestSpec("variable_inspection", AdapterProfile.DEBUGPY),
     TestSpec("variable_inspection", AdapterProfile.LLDB),
 )
 TEST_NAMES: tuple[str, ...] = tuple(dict.fromkeys(spec.name for spec in TEST_SPECS))
+PROFILE_NAMES: tuple[str, ...] = tuple(profile.value for profile in AdapterProfile)
+
+
+def validate_test_specs(e2e_sources: Iterable[Path] | None = None) -> None:
+    sources = E2E_TESTS_DIR.glob("*.rs") if e2e_sources is None else e2e_sources
+    discovered = {path.stem for path in sources}
+    registered = set(TEST_NAMES)
+    missing = sorted(discovered - registered)
+    unknown = sorted(registered - discovered)
+    if missing or unknown:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing from TEST_SPECS: {', '.join(missing)}")
+        if unknown:
+            details.append(f"no source file in {E2E_TESTS_DIR}: {', '.join(unknown)}")
+        raise RuntimeError(f"E2E test registry mismatch ({'; '.join(details)})")
 
 
 def _render_compiler_message(message: dict[object, object]) -> None:
@@ -169,6 +194,7 @@ def _build_executable(command: list[str], executable_name: str) -> Path:
     )
     if process.stdout is None:
         process.kill()
+        process.wait()
         raise RuntimeError("Cargo build stdout was not captured")
 
     executable: Path | None = None
@@ -200,6 +226,7 @@ def _build_dapper() -> Path:
         [
             "cargo",
             "build",
+            "--locked",
             "--package",
             "dapper_cli",
             "--bin",
@@ -215,6 +242,7 @@ def _build_fake_adapter() -> Path:
         [
             "cargo",
             "build",
+            "--locked",
             "--manifest-path",
             str(TEST_MANIFEST),
             "--features",
@@ -393,6 +421,7 @@ def _run_test(
     command = [
         "cargo",
         "test",
+        "--locked",
         "--manifest-path",
         str(TEST_MANIFEST),
         "--features",
@@ -409,7 +438,7 @@ def _run_test(
     ).returncode
 
 
-def _parse_options() -> RunnerOptions:
+def _parse_options(argv: Sequence[str] | None = None) -> RunnerOptions:
     parser = argparse.ArgumentParser(description="Run Dapper end-to-end tests")
     parser.add_argument(
         "--test",
@@ -418,8 +447,8 @@ def _parse_options() -> RunnerOptions:
     )
     parser.add_argument(
         "--adapter",
-        choices=(AdapterProfile.DEBUGPY.value, AdapterProfile.LLDB.value),
-        help="Run only variants for this external adapter",
+        choices=PROFILE_NAMES,
+        help="Run only variants for this adapter profile",
     )
     debugpy_source = parser.add_mutually_exclusive_group()
     debugpy_source.add_argument(
@@ -449,11 +478,11 @@ def _parse_options() -> RunnerOptions:
     parser.add_argument(
         "--require-profile",
         action="append",
-        choices=(AdapterProfile.DEBUGPY.value, AdapterProfile.LLDB.value),
+        choices=PROFILE_NAMES,
         default=[],
         help="Fail rather than skip when this adapter profile is unavailable",
     )
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(argv)
     required_profiles = frozenset(
         AdapterProfile(profile)
         for profile in cast(list[str], arguments.require_profile)
@@ -550,6 +579,15 @@ def _resolve_profiles(
                 test_specs, AdapterProfile.LLDB, reason, LLDB_SETUP_COMMAND, options
             )
 
+    available_profiles = {spec.profile for spec in test_specs}
+    missing_required = sorted(
+        options.required_profiles - available_profiles,
+        key=lambda profile: profile.value,
+    )
+    if missing_required:
+        names = ", ".join(profile.value for profile in missing_required)
+        raise RuntimeError(f"no selected tests use required profile(s): {names}")
+
     return ResolvedProfiles(test_specs, debugpy_adapter, lldb_adapter, lldb_compiler)
 
 
@@ -592,6 +630,7 @@ def main() -> int:
     options = _parse_options()
     test_specs = _selected_tests(options)
     try:
+        validate_test_specs()
         if not test_specs:
             raise RuntimeError("no tests match the requested test and adapter")
         profiles = _resolve_profiles(options, test_specs)

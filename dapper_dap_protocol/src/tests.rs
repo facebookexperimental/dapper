@@ -303,6 +303,45 @@ fn test_error_response_body_substitution_is_single_pass() {
 }
 
 #[test]
+fn test_error_response_body_substitution_after_literal_open_brace() {
+    let cases = [
+        (
+            "expected '}' after '{' in {file}",
+            json!({"file": "main.rs"}),
+            "expected '}' after '{' in main.rs",
+        ),
+        ("{{file}}", json!({"file": "main.rs"}), "{main.rs}"),
+        (
+            "unclosed { before {a} and {b}",
+            json!({"a": "1", "b": "2"}),
+            "unclosed { before 1 and 2",
+        ),
+    ];
+
+    for (format, variables, expected) in cases {
+        let msg = parse_message(json!({
+            "seq": 10,
+            "type": "response",
+            "request_seq": 5,
+            "success": false,
+            "command": "evaluate",
+            "body": {
+                "error": {
+                    "id": 2,
+                    "format": format,
+                    "variables": variables
+                }
+            }
+        }));
+
+        let Message::Response(resp) = msg else {
+            panic!("Expected Response");
+        };
+        assert_eq!(resp.error_message(), expected, "format={format:?}");
+    }
+}
+
+#[test]
 fn test_error_response_body_preferred_over_message() {
     // Per the DAP spec `message` is a short machine-readable string while
     // `body.error.format` carries the display text, so the body wins.

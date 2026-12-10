@@ -155,13 +155,15 @@ fn substitute_placeholders(format: &str, variables: Option<&Map<String, Value>>)
         let Some(close) = rest.find('}') else {
             break;
         };
-        let (placeholder, tail) = rest.split_at(close + 1);
-        let name = &placeholder[1..close];
+        let start = rest[..close].rfind('{').unwrap_or(0);
+        text.push_str(&rest[..start]);
+        let placeholder = &rest[start..=close];
+        let name = &rest[start + 1..close];
         match variables.and_then(|v| v.get(name)).and_then(Value::as_str) {
             Some(value) => text.push_str(value),
             None => text.push_str(placeholder),
         }
-        rest = tail;
+        rest = &rest[close + 1..];
     }
     text.push_str(rest);
     text

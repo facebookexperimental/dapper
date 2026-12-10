@@ -2162,6 +2162,34 @@ async fn test_wire_non_digit_content_length_rejected() {
     }
 }
 
+#[tokio::test]
+async fn test_wire_large_body_incremental_read_and_truncation() {
+    let large_output = "a".repeat(128 * 1024);
+    let msg1 = Message::Event(Event::new(EventKind::Output(OutputEventBody {
+        output: large_output,
+        ..Default::default()
+    })));
+    let msg2 = Message::Request(Request::new(RequestCommand::Threads));
+
+    let mut wire = msg1.format().unwrap();
+    wire.extend_from_slice(&msg2.format().unwrap());
+
+    let mut cursor = tokio::io::BufReader::new(wire.as_slice());
+    let parsed1 = Message::read(&mut cursor).await.unwrap().unwrap();
+    let parsed2 = Message::read(&mut cursor).await.unwrap().unwrap();
+    assert_eq!(parsed1, msg1);
+    assert_eq!(parsed2, msg2);
+
+    let truncated = format!("Content-Length: {}\r\n\r\n{{}}", MAX_DAP_MESSAGE_SIZE - 1);
+    let mut cursor = tokio::io::BufReader::new(truncated.as_bytes());
+    match Message::read(&mut cursor).await {
+        Err(ProtocolError::IoError(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        other => panic!("Expected IoError(UnexpectedEof), got {other:?}"),
+    }
+}
+
 #[test]
 fn test_parse_set_exception_breakpoints_response_no_body() {
     let msg = parse_message(json!({

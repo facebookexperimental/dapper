@@ -367,10 +367,25 @@ impl Message {
             return Err(ProtocolError::MessageTooLarge(dropped));
         }
 
-        let content_length =
+        let expected_len =
             usize::try_from(content_length).expect("should fit: at most MAX_DAP_MESSAGE_SIZE");
-        let mut content = vec![0; content_length];
-        input_buffer.read_exact(&mut content).await?;
+        // Cap initial allocation so a truncated header claiming up to MAX_DAP_MESSAGE_SIZE
+        // does not eagerly allocate 10 MiB before body bytes arrive.
+        let mut content = Vec::with_capacity(expected_len.min(64 * 1024));
+        (&mut *input_buffer)
+            .take(content_length)
+            .read_to_end(&mut content)
+            .await?;
+        if content.len() != expected_len {
+            return Err(ProtocolError::IoError(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "unexpected EOF while reading message body: expected {} bytes, got {}",
+                    expected_len,
+                    content.len()
+                ),
+            )));
+        }
 
         let content = std::str::from_utf8(content.as_slice())?;
         let message: Self = serde_json::from_str(content)?;

@@ -179,13 +179,13 @@ impl DebugSessionTracker {
                 RequestCommand::Launch(args) => {
                     self.track_launch_or_attach(
                         RequestType::Launch,
-                        serde_json::to_value(&args.extra).ok(),
+                        serde_json::to_value(args).ok(),
                     );
                 }
                 RequestCommand::Attach(args) => {
                     self.track_launch_or_attach(
                         RequestType::Attach,
-                        serde_json::to_value(&args.extra).ok(),
+                        serde_json::to_value(args).ok(),
                     );
                 }
                 _ => {}
@@ -2341,5 +2341,59 @@ mod tests {
         let installed = tracker.get_installed_exception_filters();
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].filter, "old");
+    }
+
+    #[test]
+    fn test_launch_and_attach_preserve_no_debug_and_restart_in_debugger_args() {
+        use dapper_dap_protocol::requests::AttachRequestArguments;
+        use dapper_dap_protocol::requests::LaunchRequestArguments;
+
+        let tracker = test_tracker();
+        let launch = Request {
+            seq: Seq(1),
+            command: RequestCommand::Launch(LaunchRequestArguments {
+                no_debug: Some(true),
+                restart: Some(serde_json::json!({"generation": 1})),
+                extra: [("type".to_owned(), serde_json::json!("python"))]
+                    .into_iter()
+                    .collect(),
+            }),
+        };
+        tracker.track_message_from_client(&Message::Request(launch), ClientType::Main);
+
+        let launch_args = tracker
+            .inner
+            .lock()
+            .unwrap()
+            .debugger_args
+            .clone()
+            .expect("launch should record debugger_args");
+        assert_eq!(launch_args.get("noDebug"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            launch_args.get("__restart"),
+            Some(&serde_json::json!({"generation": 1}))
+        );
+        assert_eq!(launch_args.get("type"), Some(&serde_json::json!("python")));
+
+        let attach = Request {
+            seq: Seq(2),
+            command: RequestCommand::Attach(AttachRequestArguments {
+                restart: Some(serde_json::json!(true)),
+                extra: [("pid".to_owned(), serde_json::json!(42))]
+                    .into_iter()
+                    .collect(),
+            }),
+        };
+        tracker.track_message_from_client(&Message::Request(attach), ClientType::Main);
+
+        let attach_args = tracker
+            .inner
+            .lock()
+            .unwrap()
+            .debugger_args
+            .clone()
+            .expect("attach should record debugger_args");
+        assert_eq!(attach_args.get("__restart"), Some(&serde_json::json!(true)));
+        assert_eq!(attach_args.get("pid"), Some(&serde_json::json!(42)));
     }
 }

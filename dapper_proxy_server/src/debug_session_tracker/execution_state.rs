@@ -433,14 +433,14 @@ impl ExecutionState {
         if stopped.reason != StoppedReason::Exception {
             return true;
         }
-        let description = match stopped.description.as_ref() {
-            Some(desc) => desc.to_lowercase(),
-            None => return false,
+        let Some(description) = stopped.description.as_deref() else {
+            return true;
         };
         // Known issues in lldb-dap:
         // Attach to core files could result in spurious stopped events with reason "exception" and description "signal 0" from non crashing threads
         // Attach to running processes with "stopOnEntry": true, could result in spurious stopped events with reason "exception" and description "signal SIGSTOP" for all threads
-        !description.contains("signal 0") && !description.contains("signal sigstop")
+        !contains_ascii_case_insensitive(description, "signal 0")
+            && !contains_ascii_case_insensitive(description, "signal sigstop")
     }
 
     fn update_stop_info(stop_info: &mut Option<StopInfo>, stopped: &StoppedEventBody) -> bool {
@@ -545,6 +545,17 @@ impl ExecutionState {
             self.version += 1;
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 #[cfg(test)]
@@ -2596,5 +2607,42 @@ mod tests {
             }),
         );
         assert!(es(&inner).pending_execution_requests.is_empty());
+    }
+
+    #[test]
+    fn test_exception_stop_without_description_is_valid() {
+        let inner = make_test_inner();
+        let exc_no_desc = StoppedEventBody {
+            reason: StoppedReason::Exception,
+            thread_id: Some(ThreadId(4)),
+            description: None,
+            all_threads_stopped: Some(true),
+            ..Default::default()
+        };
+        assert!(ExecutionState::is_valid_stopped_event(&exc_no_desc));
+
+        track_to(
+            &inner,
+            &Message::Event(Event {
+                seq: 100.into(),
+                event: EventKind::Stopped(exc_no_desc),
+            }),
+        );
+        let info =
+            stop_info(&inner).expect("exception stop without description should record info");
+        assert_eq!(info.thread_id, Some(ThreadId(4)));
+        assert_eq!(info.reason, StoppedReason::Exception);
+        assert_eq!(info.description, None);
+
+        for spurious in ["SIGNAL 0", "Signal SigStop", "thread hit signal sigstop"] {
+            assert!(
+                !ExecutionState::is_valid_stopped_event(&StoppedEventBody {
+                    reason: StoppedReason::Exception,
+                    description: Some(spurious.to_owned()),
+                    ..Default::default()
+                }),
+                "expected `{spurious}` to be filtered"
+            );
+        }
     }
 }

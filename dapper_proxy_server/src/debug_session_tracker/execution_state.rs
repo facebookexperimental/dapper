@@ -32,6 +32,9 @@ pub(crate) struct PendingExecutionRequest {
     /// A stop or exit covering this thread arrived first. DAP doesn't order a resume response
     /// before the events it causes, so such a late response must not report the thread running.
     superseded: bool,
+    /// Other threads that reported a partial stop after this request was sent, so a late
+    /// all-threads resume response does not wipe them back to running.
+    concurrent_stopped_threads: HashSet<ThreadId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +183,9 @@ impl ExecutionState {
     }
 
     fn set_all_running(&mut self) {
+        for pending in self.pending_execution_requests.values_mut() {
+            pending.concurrent_stopped_threads.clear();
+        }
         match &mut self.current {
             ExecutionStatus::Live {
                 running_threads,
@@ -196,6 +202,46 @@ impl ExecutionState {
                 self.current = ExecutionStatus::Live {
                     running_threads: HashSet::new(),
                     stopped_threads: HashSet::new(),
+                    remainder_status: RemainderStatus::Running,
+                    stop_info: None,
+                };
+            }
+        }
+        self.version += 1;
+    }
+
+    fn set_all_running_except(&mut self, preserved_stopped: &HashSet<ThreadId>) {
+        if preserved_stopped.is_empty() {
+            self.set_all_running();
+            return;
+        }
+        for pending in self.pending_execution_requests.values_mut() {
+            pending
+                .concurrent_stopped_threads
+                .retain(|tid| preserved_stopped.contains(tid));
+        }
+        match &mut self.current {
+            ExecutionStatus::Live {
+                running_threads,
+                stopped_threads,
+                remainder_status,
+                stop_info,
+            } => {
+                running_threads.clear();
+                *stopped_threads = preserved_stopped.clone();
+                *remainder_status = RemainderStatus::Running;
+                if !stop_info
+                    .as_ref()
+                    .and_then(|info| info.thread_id)
+                    .is_some_and(|tid| preserved_stopped.contains(&tid))
+                {
+                    *stop_info = None;
+                }
+            }
+            _ => {
+                self.current = ExecutionStatus::Live {
+                    running_threads: HashSet::new(),
+                    stopped_threads: preserved_stopped.clone(),
                     remainder_status: RemainderStatus::Running,
                     stop_info: None,
                 };
@@ -286,6 +332,7 @@ impl ExecutionState {
                         thread_id: *thread_id,
                         single_thread: *single_thread,
                         superseded: false,
+                        concurrent_stopped_threads: HashSet::new(),
                     },
                 );
             }
@@ -335,7 +382,7 @@ impl ExecutionState {
                 {
                     let all_threads_continued = body.all_threads_continued.unwrap_or(true);
                     if all_threads_continued {
-                        self.set_all_running();
+                        self.set_all_running_except(&pending.concurrent_stopped_threads);
                     } else {
                         self.mark_thread_running(pending.thread_id);
                     }
@@ -363,7 +410,7 @@ impl ExecutionState {
                         !supports_single_thread || !pending.single_thread.unwrap_or(false);
 
                     if all_threads_continued {
-                        self.set_all_running();
+                        self.set_all_running_except(&pending.concurrent_stopped_threads);
                     } else {
                         self.mark_thread_running(pending.thread_id);
                     }
@@ -392,9 +439,13 @@ impl ExecutionState {
                 }
 
                 let all_stopped = stopped.all_threads_stopped.unwrap_or(false);
-                self.supersede_pending_requests(|pending| {
-                    all_stopped || stopped.thread_id == Some(pending.thread_id)
-                });
+                for pending in self.pending_execution_requests.values_mut() {
+                    if all_stopped || stopped.thread_id == Some(pending.thread_id) {
+                        pending.superseded = true;
+                    } else if let Some(tid) = stopped.thread_id {
+                        pending.concurrent_stopped_threads.insert(tid);
+                    }
+                }
                 if all_stopped {
                     self.set_all_stopped(stopped);
                 } else {
@@ -495,6 +546,9 @@ impl ExecutionState {
     }
 
     fn mark_thread_running(&mut self, thread_id: ThreadId) {
+        for pending in self.pending_execution_requests.values_mut() {
+            pending.concurrent_stopped_threads.remove(&thread_id);
+        }
         match &mut self.current {
             ExecutionStatus::Live {
                 running_threads,
@@ -525,6 +579,9 @@ impl ExecutionState {
     }
 
     fn forget_thread(&mut self, thread_id: ThreadId) {
+        for pending in self.pending_execution_requests.values_mut() {
+            pending.concurrent_stopped_threads.remove(&thread_id);
+        }
         let ExecutionStatus::Live {
             running_threads,
             stopped_threads,
@@ -2645,5 +2702,161 @@ mod tests {
                 "expected `{spurious}` to be filtered"
             );
         }
+    }
+
+    #[test]
+    fn test_concurrent_partial_stop_preserved_on_all_threads_continue_response() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(&inner, &continue_request(10, 1));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        track_to(&inner, &continue_response(10, true));
+
+        let state = es(&inner);
+        assert!(!state.is_thread_stopped(1.into()));
+        assert!(state.is_thread_stopped(2.into()));
+        assert!(!state.is_thread_stopped(3.into()));
+        assert_eq!(
+            stop_info(&inner),
+            breakpoint_stop_info_for(Some(ThreadId(2)))
+        );
+    }
+
+    #[test]
+    fn test_concurrent_partial_stop_preserved_on_step_all_threads_response() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(10),
+                command: RequestCommand::Next(NextArguments {
+                    thread_id: ThreadId(1),
+                    ..Default::default()
+                }),
+            }),
+        );
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 200.into(),
+                request_seq: Seq(10),
+                success: true,
+                message: None,
+                body: ResponseBody::Next,
+            }),
+        );
+
+        let state = es(&inner);
+        assert!(!state.is_thread_stopped(1.into()));
+        assert!(state.is_thread_stopped(2.into()));
+        assert!(!state.is_thread_stopped(3.into()));
+        assert_eq!(
+            stop_info(&inner),
+            breakpoint_stop_info_for(Some(ThreadId(2)))
+        );
+    }
+
+    #[test]
+    fn test_concurrent_partial_stop_cleared_when_thread_resumes_or_exits_before_response() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(&inner, &continue_request(10, 1));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 3, false));
+        track_to(
+            &inner,
+            &Message::Event(Event {
+                seq: 102.into(),
+                event: EventKind::Continued(ContinuedEventBody {
+                    thread_id: ThreadId(2),
+                    all_threads_continued: Some(false),
+                    ..Default::default()
+                }),
+            }),
+        );
+        track_to(
+            &inner,
+            &Message::Event(Event {
+                seq: 103.into(),
+                event: EventKind::Thread(ThreadEventBody {
+                    reason: ThreadReason::Exited,
+                    thread_id: ThreadId(3),
+                    ..Default::default()
+                }),
+            }),
+        );
+        track_to(&inner, &continue_response(10, true));
+
+        assert!(es(&inner).is_all_running());
+        assert_eq!(stop_info(&inner), None);
+    }
+
+    #[test]
+    fn test_concurrent_spurious_partial_stop_clears_resumed_threads_stop_info() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(&inner, &continue_request(10, 1));
+        track_to(
+            &inner,
+            &Message::Event(Event {
+                seq: 101.into(),
+                event: EventKind::Stopped(StoppedEventBody {
+                    reason: StoppedReason::Exception,
+                    thread_id: Some(ThreadId(2)),
+                    description: Some("signal 0".to_owned()),
+                    all_threads_stopped: Some(false),
+                    ..Default::default()
+                }),
+            }),
+        );
+        track_to(&inner, &continue_response(10, true));
+
+        let state = es(&inner);
+        assert!(!state.is_thread_stopped(1.into()));
+        assert!(state.is_thread_stopped(2.into()));
+        assert_eq!(
+            stop_info(&inner),
+            None,
+            "stop_info for resumed thread 1 must not survive when only thread 2 remains stopped"
+        );
+    }
+
+    #[test]
+    fn test_all_threads_resume_response_prunes_concurrent_stops_in_other_pending_requests() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        // Request A (continue t1) is pending; partial stop on t2 records {2} on A.
+        track_from(&inner, &continue_request(10, 1));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        // Request B (continue t2) completes first with allThreadsContinued=true.
+        track_from(&inner, &continue_request(11, 2));
+        track_to(&inner, &continue_response(11, true));
+        assert!(es(&inner).is_all_running());
+
+        // A's late response must not resurrect t2 as stopped.
+        track_to(&inner, &continue_response(10, true));
+        assert!(es(&inner).is_all_running());
+        assert_eq!(stop_info(&inner), None);
+
+        // Same sequence, except t3 stops while B is in flight: B's response
+        // retains t3 while pruning t2, so A's late response preserves only t3.
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(&inner, &continue_request(20, 1));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        track_from(&inner, &continue_request(21, 2));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 3, false));
+        track_to(&inner, &continue_response(21, true));
+        track_to(&inner, &continue_response(20, true));
+
+        let state = es(&inner);
+        assert!(!state.is_thread_stopped(1.into()));
+        assert!(!state.is_thread_stopped(2.into()));
+        assert!(state.is_thread_stopped(3.into()));
+        assert_eq!(
+            stop_info(&inner),
+            breakpoint_stop_info_for(Some(ThreadId(3)))
+        );
     }
 }

@@ -677,6 +677,19 @@ impl RequestCommand {
             _ => self.as_ref(),
         }
     }
+
+    pub(crate) fn has_empty_arguments(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel(None)
+                | Self::ConfigurationDone(None)
+                | Self::Restart(None)
+                | Self::Disconnect(None)
+                | Self::Terminate(None)
+                | Self::BreakpointLocations(None)
+                | Self::LoadedSources(None)
+        )
+    }
 }
 
 #[cfg(test)]

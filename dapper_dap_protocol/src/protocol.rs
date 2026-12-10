@@ -11,6 +11,7 @@ use derive_more::TryInto;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::Serializer;
 use serde_json::Map;
 use serde_json::Value;
 use thiserror::Error;
@@ -44,13 +45,41 @@ const MAX_DAP_HEADER_LINE_SIZE: usize = 8 * 1024;
 /// non-standard adapter extensions while still being a tight upper bound.
 const MAX_DAP_HEADER_COUNT: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
     #[serde(default)]
     pub seq: Seq,
     #[serde(flatten)]
     pub command: RequestCommand,
+}
+
+impl Serialize for Request {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.command.has_empty_arguments() {
+            #[derive(Serialize)]
+            struct EmptyRequest<'a> {
+                seq: Seq,
+                command: &'a str,
+            }
+            return EmptyRequest {
+                seq: self.seq,
+                command: self.command_name(),
+            }
+            .serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct WireRequest<'a> {
+            seq: Seq,
+            #[serde(flatten)]
+            command: &'a RequestCommand,
+        }
+        WireRequest {
+            seq: self.seq,
+            command: &self.command,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl Request {
@@ -66,7 +95,7 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Response {
     #[serde(default)]
@@ -78,6 +107,48 @@ pub struct Response {
     pub message: Option<String>,
     #[serde(flatten)]
     pub body: ResponseBody,
+}
+
+impl Serialize for Response {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.body.has_empty_body() {
+            #[derive(Serialize)]
+            struct EmptyResponse<'a> {
+                seq: Seq,
+                request_seq: Seq,
+                success: bool,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                message: Option<&'a str>,
+                command: &'a str,
+            }
+            return EmptyResponse {
+                seq: self.seq,
+                request_seq: self.request_seq,
+                success: self.success,
+                message: self.message.as_deref(),
+                command: self.command_name(),
+            }
+            .serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct WireResponse<'a> {
+            seq: Seq,
+            request_seq: Seq,
+            success: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            message: Option<&'a str>,
+            #[serde(flatten)]
+            body: &'a ResponseBody,
+        }
+        WireResponse {
+            seq: self.seq,
+            request_seq: self.request_seq,
+            success: self.success,
+            message: self.message.as_deref(),
+            body: &self.body,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A request was answered with `success: false`. Usually the adapter received
@@ -169,13 +240,41 @@ fn substitute_placeholders(format: &str, variables: Option<&Map<String, Value>>)
     text
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
     #[serde(default)]
     pub seq: Seq,
     #[serde(flatten)]
     pub event: EventKind,
+}
+
+impl Serialize for Event {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.event.has_empty_body() {
+            #[derive(Serialize)]
+            struct EmptyEvent<'a> {
+                seq: Seq,
+                event: &'a str,
+            }
+            return EmptyEvent {
+                seq: self.seq,
+                event: self.event_name(),
+            }
+            .serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct WireEvent<'a> {
+            seq: Seq,
+            #[serde(flatten)]
+            event: &'a EventKind,
+        }
+        WireEvent {
+            seq: self.seq,
+            event: &self.event,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl Event {
@@ -395,29 +494,12 @@ impl Message {
         Ok(Some(message))
     }
 
-    /// Serialize the message to a JSON `Value`, sanitizing any null content
-    /// fields produced by serde's adjacently tagged enum serialization.
-    ///
-    /// When an `Option`-wrapped variant (e.g. `ConfigurationDone(None)`) is
-    /// serialized with `#[serde(tag = "command", content = "arguments")]`,
-    /// serde emits `"arguments": null`. The DAP spec does not permit null
-    /// for these fields — they should either be omitted or be a valid object.
-    /// This method strips those null entries.
     pub fn to_value(&self) -> ProtocolResult<Value> {
-        let mut val = serde_json::to_value(self)?;
-        if let Value::Object(ref mut map) = val {
-            for key in &["arguments", "body"] {
-                if map.get(*key).is_some_and(Value::is_null) {
-                    map.remove(*key);
-                }
-            }
-        }
-        Ok(val)
+        Ok(serde_json::to_value(self)?)
     }
 
     pub fn format(&self) -> ProtocolResult<Vec<u8>> {
-        let val = self.to_value()?;
-        let json_bytes = serde_json::to_vec(&val)?;
+        let json_bytes = serde_json::to_vec(self)?;
 
         // "Content-Length: \r\n\r\n" (20 bytes) + up to 10 digits for the length value
         let mut buf = Vec::with_capacity(32 + json_bytes.len());

@@ -2390,6 +2390,89 @@ fn test_data_breakpoint_info_null_data_id_survives_reserialization() {
     );
 }
 
+#[test]
+fn test_none_payload_variants_omit_arguments_and_body_via_serde_directly() {
+    let none_requests = [
+        RequestCommand::Cancel(None),
+        RequestCommand::ConfigurationDone(None),
+        RequestCommand::Restart(None),
+        RequestCommand::Disconnect(None),
+        RequestCommand::Terminate(None),
+        RequestCommand::BreakpointLocations(None),
+        RequestCommand::LoadedSources(None),
+    ];
+    for cmd in none_requests {
+        let msg = Message::Request(Request::new(cmd));
+        let json_str = serde_json::to_string(&msg).unwrap();
+        assert!(
+            !json_str.contains("\"arguments\""),
+            "None-payload request must omit arguments directly in serde_json::to_string: {json_str}"
+        );
+        let roundtrip: Message = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(roundtrip, msg);
+    }
+
+    let none_responses = [
+        ResponseBody::Initialize(None),
+        ResponseBody::SetExceptionBreakpoints(None),
+        ResponseBody::ReadMemory(None),
+        ResponseBody::WriteMemory(None),
+        ResponseBody::Disassemble(None),
+        ResponseBody::Locations(None),
+    ];
+    for body in none_responses {
+        let msg = Message::Response(Response {
+            seq: Seq(1),
+            request_seq: Seq(1),
+            success: true,
+            message: None,
+            body,
+        });
+        let json_str = serde_json::to_string(&msg).unwrap();
+        assert!(
+            !json_str.contains("\"body\""),
+            "None-payload response must omit body directly in serde_json::to_string: {json_str}"
+        );
+        let roundtrip: Message = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(roundtrip, msg);
+    }
+
+    let none_events = [EventKind::Initialized(None), EventKind::Terminated(None)];
+    for event in none_events {
+        let msg = Message::Event(Event::new(event));
+        let json_str = serde_json::to_string(&msg).unwrap();
+        assert!(
+            !json_str.contains("\"body\""),
+            "None-payload event must omit body directly in serde_json::to_string: {json_str}"
+        );
+        let roundtrip: Message = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(roundtrip, msg);
+    }
+}
+
+#[tokio::test]
+async fn test_custom_message_retains_explicit_null_arguments_and_body() {
+    let incoming = json!({
+        "type": "custom",
+        "arguments": null,
+        "body": null,
+        "flag": true
+    });
+    let msg: Message = serde_json::from_value(incoming).unwrap();
+    assert!(matches!(msg, Message::Custom(_)));
+
+    let val = msg.to_value().unwrap();
+    assert_eq!(val.get("arguments"), Some(&serde_json::Value::Null));
+    assert_eq!(val.get("body"), Some(&serde_json::Value::Null));
+
+    let wire = msg.format().unwrap();
+    let mut cursor = tokio::io::BufReader::new(wire.as_slice());
+    let parsed = Message::read(&mut cursor).await.unwrap().unwrap();
+    let parsed_val = parsed.to_value().unwrap();
+    assert_eq!(parsed_val.get("arguments"), Some(&serde_json::Value::Null));
+    assert_eq!(parsed_val.get("body"), Some(&serde_json::Value::Null));
+}
+
 // -- i64_from_value tests --
 
 #[test]

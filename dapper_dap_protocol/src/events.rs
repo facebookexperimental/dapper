@@ -277,4 +277,8 @@ impl EventKind {
             _ => self.as_ref(),
         }
     }
+
+    pub(crate) fn has_empty_body(&self) -> bool {
+        matches!(self, Self::Initialized(None) | Self::Terminated(None))
+    }
 }

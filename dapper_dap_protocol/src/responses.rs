@@ -404,4 +404,16 @@ impl ResponseBody {
             _ => self.as_ref(),
         }
     }
+
+    pub(crate) fn has_empty_body(&self) -> bool {
+        matches!(
+            self,
+            Self::Initialize(None)
+                | Self::SetExceptionBreakpoints(None)
+                | Self::ReadMemory(None)
+                | Self::WriteMemory(None)
+                | Self::Disassemble(None)
+                | Self::Locations(None)
+        )
+    }
 }

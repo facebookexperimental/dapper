@@ -10,6 +10,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
@@ -34,6 +36,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 // Above dapper's own 60s `continue` and raw-request timeouts, so dapper reports those itself.
 // Tests that exercise the `[request]` timeout configure a shorter one.
 const DEBUG_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+static SCOPE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Temp file used to capture adapter diagnostics for panicking tests.
 pub struct AdapterLog {
@@ -440,14 +445,27 @@ pub fn dapper_command(dapper: &DapperExecutable, subcommand: &str) -> Command {
         dapper_session::get_user_temp_dir().join("test_sessions"),
     );
     command.env("DAPPER_DISABLE_SCUBA", "1");
+    // Child processes are non-test builds that would otherwise load the
+    // developer's config file or append to the shared log file.
+    command.env(
+        "DAPPER_CONFIG_DIR",
+        dapper_session::get_user_temp_dir()
+            .join(format!("dapper-e2e-absent-config-{}", std::process::id())),
+    );
+    command.env_remove("DAPPER_OUTPUT_JSON");
+    command.env_remove("DAPPER_OVERRIDE_TOKEN");
+    command.env("DAPPER_LOG_PATH", NULL_DEVICE);
     command
 }
 
 /// Generates a unique scope ID for an E2E test session.
 pub fn generate_test_scope_id(test_name: &str) -> ScopeId {
+    let counter = SCOPE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(
-        "test-{}-{}",
+        "test-{}-{}-{}-{}",
         test_name,
+        std::process::id(),
+        counter,
         SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("the system clock should be after the Unix epoch")
@@ -696,6 +714,8 @@ pub(crate) fn dapper_executable() -> Result<DapperExecutable> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
     use std::process::Command;
     use std::time::Duration;
     use std::time::Instant;
@@ -705,7 +725,9 @@ mod tests {
 
     use super::DapClient;
     use super::DapperExecutable;
+    use super::NULL_DEVICE;
     use super::dapper_command;
+    use super::generate_test_scope_id;
     use super::run_debug_command_with_binary;
 
     fn client_running(command: Command) -> DapClient {
@@ -955,5 +977,69 @@ mod tests {
             .expect("the matching event should arrive");
 
         assert_eq!(event.event, "stopped");
+    }
+
+    #[test]
+    fn dapper_command_isolates_environment_and_allows_overrides() {
+        let mut command =
+            dapper_command(&DapperExecutable::Standalone("dapper".to_owned()), "debug");
+        let envs: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+
+        assert!(
+            envs.get(OsStr::new("DAPPER_CONFIG_DIR"))
+                .and_then(|v| *v)
+                .is_some(),
+            "DAPPER_CONFIG_DIR should default to an absent path"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("DAPPER_OUTPUT_JSON")),
+            Some(&None),
+            "DAPPER_OUTPUT_JSON should be cleared"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("DAPPER_OVERRIDE_TOKEN")),
+            Some(&None),
+            "DAPPER_OVERRIDE_TOKEN should be cleared"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("DAPPER_LOG_PATH")),
+            Some(&Some(OsStr::new(NULL_DEVICE))),
+            "DAPPER_LOG_PATH should default to the null device"
+        );
+
+        command
+            .env("DAPPER_CONFIG_DIR", "/custom/config")
+            .env("DAPPER_OUTPUT_JSON", "true")
+            .env("DAPPER_OVERRIDE_TOKEN", "test-override-token")
+            .env("DAPPER_LOG_PATH", "/custom/dapper.log");
+        let overridden: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+
+        assert_eq!(
+            overridden.get(OsStr::new("DAPPER_CONFIG_DIR")),
+            Some(&Some(OsStr::new("/custom/config")))
+        );
+        assert_eq!(
+            overridden.get(OsStr::new("DAPPER_OUTPUT_JSON")),
+            Some(&Some(OsStr::new("true")))
+        );
+        assert_eq!(
+            overridden.get(OsStr::new("DAPPER_OVERRIDE_TOKEN")),
+            Some(&Some(OsStr::new("test-override-token")))
+        );
+        assert_eq!(
+            overridden.get(OsStr::new("DAPPER_LOG_PATH")),
+            Some(&Some(OsStr::new("/custom/dapper.log")))
+        );
+    }
+
+    #[test]
+    fn generate_test_scope_id_includes_pid_and_monotonic_counter() {
+        let first = generate_test_scope_id("unique");
+        let second = generate_test_scope_id("unique");
+        let prefix = format!("test-unique-{}-", std::process::id());
+
+        assert!(first.as_str().starts_with(&prefix), "{first}");
+        assert!(second.as_str().starts_with(&prefix), "{second}");
+        assert_ne!(first, second);
     }
 }

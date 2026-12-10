@@ -109,16 +109,6 @@ async fn spawn_mcp_client(
                     }
                     OutputFormat::Plaintext => {}
                 }
-
-                // The child is a non-test build and would otherwise read the
-                // developer's real config; this directory is never created, so
-                // it falls back to defaults.
-                command.env(
-                    "DAPPER_CONFIG_DIR",
-                    dapper_session::get_user_temp_dir()
-                        .join(format!("dapper-e2e-absent-config-{}", std::process::id())),
-                );
-                command.env_remove("DAPPER_OUTPUT_JSON");
             }),
         )?)
         .await?;

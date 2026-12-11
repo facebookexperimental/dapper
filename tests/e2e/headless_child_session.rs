@@ -91,10 +91,9 @@ async fn headless_start_debugging_spawns_child_session() -> anyhow::Result<()> {
         while let Ok(Some(line)) = reader.next_line().await {
             if let Some(ProgressEvent::DapperReady { control_port, .. }) =
                 parse_progress_event(&line)
+                && let Some(tx) = port_tx.take()
             {
-                if let Some(tx) = port_tx.take() {
-                    let _ = tx.send(control_port);
-                }
+                let _ = tx.send(control_port);
             }
         }
     });
@@ -121,13 +120,13 @@ async fn headless_start_debugging_spawns_child_session() -> anyhow::Result<()> {
         if result.success {
             let parsed: serde_json::Value = serde_json::from_str(&result.stdout)
                 .with_context(|| format!("sessions --json not valid JSON: {}", result.stdout))?;
-            if let Some(sessions) = parsed["result"]["sessions"].as_array() {
-                if let Some(found) = sessions.iter().find_map(|s| {
+            if let Some(sessions) = parsed["result"]["sessions"].as_array()
+                && let Some(found) = sessions.iter().find_map(|s| {
                     let port = s["controlPlanePort"].as_u64()?;
                     (port != parent_port as u64).then_some(port)
-                }) {
-                    break found as u16;
-                }
+                })
+            {
+                break found as u16;
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;

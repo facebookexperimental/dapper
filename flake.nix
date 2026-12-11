@@ -37,7 +37,6 @@
 
       cargoLock = {
         lockFile = ./Cargo.lock;
-        allowBuiltinFetchGit = true;
       };
 
       # Stable rustfmt ignores the import options in `rustfmt.toml`.

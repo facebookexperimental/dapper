@@ -8,8 +8,6 @@
 //! allow list of [`Grant`]s, single operations or [`Preset`]s of them, builds
 //! a policy from names.
 
-#![warn(clippy::all)]
-
 mod grant;
 mod operation;
 mod policy;

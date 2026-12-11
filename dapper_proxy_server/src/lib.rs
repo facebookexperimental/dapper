@@ -3,8 +3,6 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-#![warn(clippy::all)]
-
 pub(crate) mod backend;
 pub(crate) mod client;
 pub(crate) mod dapper_event;

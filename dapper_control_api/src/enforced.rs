@@ -3,7 +3,6 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-use std::convert::identity;
 use std::sync::Arc;
 
 use dapper_access::NotPermitted;
@@ -12,7 +11,10 @@ use dapper_access::Policy;
 use dapper_access::operation_names;
 use dapper_access::operations_needed_by;
 use dapper_dap_protocol::data_types::FrameId;
+use dapper_dap_protocol::data_types::Scope;
+use dapper_dap_protocol::data_types::Source;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
+use dapper_dap_protocol::data_types::StackFrame;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
 use dapper_dap_protocol::enums::EvaluateContext;
@@ -178,6 +180,149 @@ fn breakpoint_without_values(breakpoint: BreakpointInfo) -> BreakpointInfo {
     }
 }
 
+fn source_without_values(source: Source) -> Source {
+    let Source {
+        name,
+        path,
+        source_reference,
+        presentation_hint,
+        origin,
+        sources,
+        adapter_data: _,
+        checksums,
+        extra: _,
+    } = source;
+    Source {
+        name,
+        path,
+        source_reference,
+        presentation_hint,
+        origin,
+        sources: sources.map(|nested| nested.into_iter().map(source_without_values).collect()),
+        adapter_data: None,
+        checksums,
+        extra: Default::default(),
+    }
+}
+
+fn scope_without_values(mut scope: Scope) -> Scope {
+    scope.source = scope.source.map(source_without_values);
+    scope.extra.clear();
+    scope
+}
+
+fn stack_frame_without_values(mut frame: StackFrame) -> StackFrame {
+    frame.source = frame.source.map(source_without_values);
+    frame.extra.clear();
+    frame
+}
+
+fn scopes_without_values(scopes_result: ScopesResult) -> ScopesResult {
+    let ScopesResult {
+        scopes,
+        locals: _,
+        locals_reference: _,
+        frame_id,
+        extra: _,
+    } = scopes_result;
+    ScopesResult {
+        scopes: scopes.into_iter().map(scope_without_values).collect(),
+        locals: None,
+        locals_reference: None,
+        frame_id,
+        extra: Default::default(),
+    }
+}
+
+fn stack_trace_without_values(stack_trace: StackTraceResult) -> StackTraceResult {
+    let StackTraceResult {
+        stack_frames,
+        start_frame,
+        has_more_frames,
+        scopes,
+        thread_id,
+        extra: _,
+    } = stack_trace;
+    StackTraceResult {
+        stack_frames: stack_frames
+            .into_iter()
+            .map(stack_frame_without_values)
+            .collect(),
+        start_frame,
+        has_more_frames,
+        scopes: scopes.map(scopes_without_values),
+        thread_id,
+        extra: Default::default(),
+    }
+}
+
+fn threads_without_values(threads_result: ThreadsResult) -> ThreadsResult {
+    let ThreadsResult {
+        threads,
+        stack_trace,
+        extra: _,
+    } = threads_result;
+    ThreadsResult {
+        threads,
+        stack_trace: stack_trace.map(stack_trace_without_values),
+        extra: Default::default(),
+    }
+}
+
+fn set_breakpoints_without_values(result: SetBreakpointsResult) -> SetBreakpointsResult {
+    let SetBreakpointsResult {
+        breakpoints,
+        source_path,
+        new_count,
+        existing_count,
+        extra: _,
+    } = result;
+    SetBreakpointsResult {
+        breakpoints: breakpoints
+            .into_iter()
+            .map(breakpoint_without_values)
+            .collect(),
+        source_path,
+        new_count,
+        existing_count,
+        extra: Default::default(),
+    }
+}
+
+fn set_exception_breakpoints_without_values(
+    result: SetExceptionBreakpointsResult,
+) -> SetExceptionBreakpointsResult {
+    let SetExceptionBreakpointsResult {
+        installed,
+        new_count,
+        existing_count,
+        extra: _,
+    } = result;
+    SetExceptionBreakpointsResult {
+        installed,
+        new_count,
+        existing_count,
+        extra: Default::default(),
+    }
+}
+
+fn capabilities_without_values(
+    CapabilitiesResult(capabilities): CapabilitiesResult,
+) -> CapabilitiesResult {
+    CapabilitiesResult(capabilities.map(|mut caps| {
+        caps.extra.clear();
+        caps
+    }))
+}
+
+fn status_without_values(result: StatusResult) -> StatusResult {
+    let StatusResult { access, extra: _ } = result;
+    StatusResult {
+        access,
+        extra: Default::default(),
+    }
+}
+
 /// `context` without what the program printed, what the adapter said about
 /// why it stopped, which may quote its data, launch arguments or environment
 /// secrets in session metadata, and fields this dapper does not know, which
@@ -298,7 +443,7 @@ fn navigation_without_values(navigation: NavigationResult) -> NavigationResult {
 }
 
 /// `raw` without the program's data in the event it waited for. The response
-/// body is left as it is: a request whose response holds values needs
+/// body is left as it is: requests whose responses hold values require
 /// `read_values`.
 fn raw_without_values(raw: RawDapResult) -> RawDapResult {
     let RawDapResult {
@@ -362,7 +507,9 @@ where
             .inner
             .threads(self.shown(expansion, without_locals))
             .await?;
-        Ok(self.shown(result, |result| result_without_values(result, identity)))
+        Ok(self.shown(result, |result| {
+            result_without_values(result, threads_without_values)
+        }))
     }
 
     async fn stack_trace(
@@ -382,7 +529,9 @@ where
                 self.shown(expansion, without_locals),
             )
             .await?;
-        Ok(self.shown(result, |result| result_without_values(result, identity)))
+        Ok(self.shown(result, |result| {
+            result_without_values(result, stack_trace_without_values)
+        }))
     }
 
     async fn scopes(
@@ -395,7 +544,9 @@ where
             .inner
             .scopes(frame_id, self.shown(expansion, without_locals))
             .await?;
-        Ok(self.shown(result, |result| result_without_values(result, identity)))
+        Ok(self.shown(result, |result| {
+            result_without_values(result, scopes_without_values)
+        }))
     }
 
     async fn variables(
@@ -445,7 +596,9 @@ where
             .inner
             .set_breakpoints(source_path, clear_existing, breakpoint_specs)
             .await?;
-        Ok(self.shown(result, |result| result_without_values(result, identity)))
+        Ok(self.shown(result, |result| {
+            result_without_values(result, set_breakpoints_without_values)
+        }))
     }
 
     async fn set_exception_breakpoints(
@@ -458,7 +611,9 @@ where
             .inner
             .set_exception_breakpoints(filters, clear_existing)
             .await?;
-        Ok(self.shown(result, |result| result_without_values(result, identity)))
+        Ok(self.shown(result, |result| {
+            result_without_values(result, set_exception_breakpoints_without_values)
+        }))
     }
 
     async fn send_dap_request(
@@ -478,7 +633,9 @@ where
     async fn capabilities(&self) -> anyhow::Result<ControlPlaneResult<CapabilitiesResult>> {
         self.check("capabilities", EnumSet::empty())?;
         let result = self.inner.capabilities().await?;
-        Ok(self.shown(result, |result| result_without_values(result, identity)))
+        Ok(self.shown(result, |result| {
+            result_without_values(result, capabilities_without_values)
+        }))
     }
 
     async fn status(&self) -> anyhow::Result<ControlPlaneResult<StatusResult>> {
@@ -490,7 +647,7 @@ where
         };
         Ok(
             self.shown(ControlPlaneResult { result, context }, |result| {
-                result_without_values(result, identity)
+                result_without_values(result, status_without_values)
             }),
         )
     }
@@ -828,5 +985,141 @@ mod tests {
                 assert!(line.contains(&field), "`{field}` should be in: {line}");
             }
         }
+    }
+
+    #[test]
+    fn result_strippers_clear_locals_breakpoint_messages_and_extra() {
+        let source_with_secrets = Source {
+            name: Some("pay.py".to_owned()),
+            path: Some("/src/pay.py".to_owned()),
+            adapter_data: Some(json!({"token": "secret"})),
+            sources: Some(vec![Source {
+                name: Some("nested.py".to_owned()),
+                adapter_data: Some(json!({"nested": "secret"})),
+                extra: unknown_fields(),
+                ..Default::default()
+            }]),
+            extra: unknown_fields(),
+            ..Default::default()
+        };
+        let scopes = ScopesResult {
+            scopes: vec![Scope {
+                name: "Locals".to_owned(),
+                variables_reference: VariablesReference(7),
+                source: Some(source_with_secrets.clone()),
+                extra: unknown_fields(),
+                ..Default::default()
+            }],
+            locals: Some(vec![dapper_dap_protocol::data_types::Variable {
+                name: "secret".to_owned(),
+                value: "4111".to_owned(),
+                ..Default::default()
+            }]),
+            locals_reference: Some(VariablesReference(7)),
+            frame_id: FrameId(1),
+            extra: unknown_fields(),
+        };
+        let stack = StackTraceResult {
+            stack_frames: vec![StackFrame {
+                id: FrameId(1),
+                name: "pay".to_owned(),
+                source: Some(source_with_secrets),
+                extra: unknown_fields(),
+                ..Default::default()
+            }],
+            scopes: Some(scopes.clone()),
+            thread_id: ThreadId(3),
+            extra: unknown_fields(),
+            ..Default::default()
+        };
+        let threads = ThreadsResult {
+            threads: vec![dapper_dap_protocol::data_types::Thread {
+                id: ThreadId(3),
+                name: "main".to_owned(),
+            }],
+            stack_trace: Some(stack.clone()),
+            extra: unknown_fields(),
+        };
+
+        let stripped_scopes = scopes_without_values(scopes);
+        assert!(stripped_scopes.locals.is_none());
+        assert!(stripped_scopes.locals_reference.is_none());
+        assert!(stripped_scopes.extra.is_empty());
+        assert!(stripped_scopes.scopes[0].extra.is_empty());
+        let scope_source = stripped_scopes.scopes[0]
+            .source
+            .as_ref()
+            .expect("source stays");
+        assert!(scope_source.adapter_data.is_none());
+        assert!(scope_source.extra.is_empty());
+        let nested_source = &scope_source.sources.as_ref().unwrap()[0];
+        assert!(nested_source.adapter_data.is_none());
+        assert!(nested_source.extra.is_empty());
+
+        let stripped_stack = stack_trace_without_values(stack);
+        assert!(stripped_stack.extra.is_empty());
+        assert!(stripped_stack.stack_frames[0].extra.is_empty());
+        let frame_source = stripped_stack.stack_frames[0]
+            .source
+            .as_ref()
+            .expect("frame source stays");
+        assert!(frame_source.adapter_data.is_none());
+        assert!(frame_source.extra.is_empty());
+        let nested_scopes = stripped_stack.scopes.expect("scopes stay");
+        assert!(nested_scopes.locals.is_none());
+        assert!(nested_scopes.locals_reference.is_none());
+        assert!(nested_scopes.extra.is_empty());
+
+        let stripped_threads = threads_without_values(threads);
+        assert!(stripped_threads.extra.is_empty());
+        let nested_stack = stripped_threads.stack_trace.expect("stack trace stays");
+        assert!(nested_stack.extra.is_empty());
+        assert!(nested_stack.scopes.expect("scopes stay").locals.is_none());
+
+        let set_bp = set_breakpoints_without_values(SetBreakpointsResult {
+            breakpoints: vec![BreakpointInfo {
+                line: 10,
+                verified: false,
+                message: Some("secret value".to_owned()),
+                extra: unknown_fields(),
+                ..Default::default()
+            }],
+            source_path: "/src/pay.py".to_owned(),
+            new_count: 1,
+            existing_count: 0,
+            extra: unknown_fields(),
+        });
+        assert!(set_bp.extra.is_empty());
+        assert!(set_bp.breakpoints[0].message.is_none());
+        assert!(set_bp.breakpoints[0].extra.is_empty());
+
+        let set_exc = set_exception_breakpoints_without_values(SetExceptionBreakpointsResult {
+            installed: vec![dapper_session::ExceptionFilterEntry {
+                filter: "uncaught".to_owned(),
+                condition: None,
+            }],
+            new_count: 1,
+            existing_count: 0,
+            extra: unknown_fields(),
+        });
+        assert!(set_exc.extra.is_empty());
+        assert_eq!(set_exc.installed.len(), 1);
+
+        let caps = capabilities_without_values(CapabilitiesResult(Some(
+            dapper_dap_protocol::capabilities::Capabilities {
+                supports_step_back: Some(true),
+                extra: unknown_fields(),
+                ..Default::default()
+            },
+        )));
+        let inner_caps = caps.0.expect("capabilities stay");
+        assert_eq!(inner_caps.supports_step_back, Some(true));
+        assert!(inner_caps.extra.is_empty());
+
+        let status = status_without_values(StatusResult {
+            access: None,
+            extra: unknown_fields(),
+        });
+        assert!(status.extra.is_empty());
     }
 }

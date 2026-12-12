@@ -22,6 +22,8 @@ use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::events::ExitedEventBody;
 use dapper_dap_protocol::events::StoppedEventBody;
 use dapper_dap_protocol::requests::RequestCommand;
+use dapper_dap_protocol::responses::ResponseBody;
+use dapper_dap_protocol::responses::UnknownResponseBody;
 use dapper_session::BreakpointInfo;
 use dapper_session::BufferedOutput;
 use dapper_session::CapabilitiesResult;
@@ -442,8 +444,9 @@ fn navigation_without_values(navigation: NavigationResult) -> NavigationResult {
     }
 }
 
-/// `raw` without the program's data in the event it waited for. The response
-/// body is left as it is: requests whose responses hold values require
+/// `raw` without the program's data in the event it waited for, or any
+/// unparsed response payload dapper cannot vet. Known response bodies are left
+/// as they are: requests whose known responses hold values require
 /// `read_values`.
 fn raw_without_values(raw: RawDapResult) -> RawDapResult {
     let RawDapResult {
@@ -451,6 +454,18 @@ fn raw_without_values(raw: RawDapResult) -> RawDapResult {
         event,
         extra: _,
     } = raw;
+    let body = match body {
+        ResponseBody::Unknown(UnknownResponseBody {
+            command,
+            body: _,
+            extra: _,
+        }) => ResponseBody::Unknown(UnknownResponseBody {
+            command,
+            body: None,
+            extra: Default::default(),
+        }),
+        other => other,
+    };
     RawDapResult {
         body,
         event: event.map(waited_event_without_values),
@@ -1121,5 +1136,288 @@ mod tests {
             extra: unknown_fields(),
         });
         assert!(status.extra.is_empty());
+    }
+
+    #[test]
+    fn raw_without_values_redacts_unknown_response_body_and_extra() {
+        let raw = RawDapResult {
+            body: ResponseBody::Unknown(UnknownResponseBody {
+                command: "vendorInspect".to_owned(),
+                body: Some(json!({"secret": "card 4111"})),
+                extra: unknown_fields(),
+            }),
+            event: None,
+            extra: unknown_fields(),
+        };
+
+        let stripped = raw_without_values(raw);
+
+        assert!(stripped.extra.is_empty());
+        assert_eq!(
+            stripped.body,
+            ResponseBody::Unknown(UnknownResponseBody {
+                command: "vendorInspect".to_owned(),
+                body: None,
+                extra: IndexMap::new(),
+            })
+        );
+    }
+
+    fn stub_ok<R>(result: R) -> anyhow::Result<ControlPlaneResult<R>> {
+        Ok(ControlPlaneResult {
+            result,
+            context: None,
+        })
+    }
+
+    struct StubControlPlane;
+
+    #[async_trait::async_trait]
+    impl DapperControlPlane for StubControlPlane {
+        async fn eval_repl(
+            &self,
+            _command: &str,
+            _frame_id: Option<FrameId>,
+            _context: EvaluateContext,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn threads(
+            &self,
+            _expansion: Expansion,
+        ) -> anyhow::Result<ControlPlaneResult<ThreadsResult>> {
+            stub_ok(ThreadsResult {
+                stack_trace: Some(StackTraceResult {
+                    scopes: Some(ScopesResult {
+                        locals: Some(vec![dapper_dap_protocol::data_types::Variable {
+                            name: "secret".to_owned(),
+                            value: "4111".to_owned(),
+                            ..Default::default()
+                        }]),
+                        locals_reference: Some(VariablesReference(7)),
+                        extra: unknown_fields(),
+                        ..Default::default()
+                    }),
+                    extra: unknown_fields(),
+                    ..Default::default()
+                }),
+                extra: unknown_fields(),
+                ..Default::default()
+            })
+        }
+
+        async fn stack_trace(
+            &self,
+            _thread_id: ThreadId,
+            _start_frame: Option<i64>,
+            _levels: Option<i64>,
+            _expansion: Expansion,
+        ) -> anyhow::Result<ControlPlaneResult<StackTraceResult>> {
+            stub_ok(StackTraceResult {
+                scopes: Some(ScopesResult {
+                    locals: Some(vec![dapper_dap_protocol::data_types::Variable {
+                        name: "secret".to_owned(),
+                        value: "4111".to_owned(),
+                        ..Default::default()
+                    }]),
+                    locals_reference: Some(VariablesReference(7)),
+                    extra: unknown_fields(),
+                    ..Default::default()
+                }),
+                extra: unknown_fields(),
+                ..Default::default()
+            })
+        }
+
+        async fn scopes(
+            &self,
+            _frame_id: FrameId,
+            _expansion: Expansion,
+        ) -> anyhow::Result<ControlPlaneResult<ScopesResult>> {
+            stub_ok(ScopesResult {
+                locals: Some(vec![dapper_dap_protocol::data_types::Variable {
+                    name: "secret".to_owned(),
+                    value: "4111".to_owned(),
+                    ..Default::default()
+                }]),
+                locals_reference: Some(VariablesReference(7)),
+                extra: unknown_fields(),
+                ..Default::default()
+            })
+        }
+
+        async fn variables(
+            &self,
+            _variables_reference: VariablesReference,
+        ) -> anyhow::Result<ControlPlaneResult<VariablesResult>> {
+            stub_ok(VariablesResult::default())
+        }
+
+        async fn navigate(
+            &self,
+            navigation_type: NavigationType,
+            _thread_id: ThreadId,
+            _single_thread: Option<bool>,
+        ) -> anyhow::Result<ControlPlaneResult<NavigationResult>> {
+            stub_ok(NavigationResult {
+                result: NavigateResult::CommandExecuted,
+                navigation_type,
+                extra: unknown_fields(),
+            })
+        }
+
+        async fn set_variable(
+            &self,
+            _variables_reference: VariablesReference,
+            _name: &str,
+            _value: &str,
+        ) -> anyhow::Result<ControlPlaneResult<SetVariableResult>> {
+            stub_ok(SetVariableResult::default())
+        }
+
+        async fn set_breakpoints(
+            &self,
+            source_path: &str,
+            _clear_existing: bool,
+            _breakpoint_specs: &[SourceBreakpoint],
+        ) -> anyhow::Result<ControlPlaneResult<SetBreakpointsResult>> {
+            stub_ok(SetBreakpointsResult {
+                breakpoints: vec![BreakpointInfo {
+                    line: 12,
+                    verified: false,
+                    message: Some("secret value".to_owned()),
+                    extra: unknown_fields(),
+                    ..Default::default()
+                }],
+                source_path: source_path.to_owned(),
+                new_count: 1,
+                existing_count: 0,
+                extra: unknown_fields(),
+            })
+        }
+
+        async fn set_exception_breakpoints(
+            &self,
+            _filters: &[String],
+            _clear_existing: bool,
+        ) -> anyhow::Result<ControlPlaneResult<SetExceptionBreakpointsResult>> {
+            stub_ok(SetExceptionBreakpointsResult {
+                extra: unknown_fields(),
+                ..Default::default()
+            })
+        }
+
+        async fn send_dap_request(
+            &self,
+            _command: RequestCommand,
+            _wait_for_event: bool,
+            _timeout_seconds: u64,
+        ) -> anyhow::Result<RawDapResult> {
+            Ok(RawDapResult {
+                body: ResponseBody::Unknown(UnknownResponseBody {
+                    command: "threads".to_owned(),
+                    body: Some(json!({"secret": "4111"})),
+                    extra: unknown_fields(),
+                }),
+                event: None,
+                extra: unknown_fields(),
+            })
+        }
+
+        async fn capabilities(&self) -> anyhow::Result<ControlPlaneResult<CapabilitiesResult>> {
+            stub_ok(CapabilitiesResult(Some(
+                dapper_dap_protocol::capabilities::Capabilities {
+                    extra: unknown_fields(),
+                    ..Default::default()
+                },
+            )))
+        }
+
+        async fn status(&self) -> anyhow::Result<ControlPlaneResult<StatusResult>> {
+            stub_ok(StatusResult {
+                access: None,
+                extra: unknown_fields(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn enforced_strips_results_when_read_values_is_withheld() {
+        let enforced = Enforced {
+            inner: Arc::new(StubControlPlane),
+            policy: Policy::try_new(Operation::Inspect | Operation::Breakpoints)
+                .expect("inspect and breakpoints form a valid policy"),
+            overridden: false,
+        };
+
+        let threads = enforced.threads(Expansion::default()).await.unwrap().result;
+        assert!(threads.extra.is_empty());
+        assert!(
+            threads
+                .stack_trace
+                .unwrap()
+                .scopes
+                .unwrap()
+                .locals
+                .is_none()
+        );
+
+        let stack = enforced
+            .stack_trace(ThreadId(1), None, None, Expansion::default())
+            .await
+            .unwrap()
+            .result;
+        assert!(stack.extra.is_empty());
+        assert!(stack.scopes.unwrap().locals.is_none());
+
+        let scopes = enforced
+            .scopes(FrameId(1), Expansion::default())
+            .await
+            .unwrap()
+            .result;
+        assert!(scopes.locals.is_none());
+        assert!(scopes.locals_reference.is_none());
+        assert!(scopes.extra.is_empty());
+
+        let bps = enforced
+            .set_breakpoints("/src/pay.py", false, &[])
+            .await
+            .unwrap()
+            .result;
+        assert!(bps.extra.is_empty());
+        assert!(bps.breakpoints[0].message.is_none());
+        assert!(bps.breakpoints[0].extra.is_empty());
+
+        let exc = enforced
+            .set_exception_breakpoints(&[], false)
+            .await
+            .unwrap()
+            .result;
+        assert!(exc.extra.is_empty());
+
+        let caps = enforced.capabilities().await.unwrap().result;
+        assert!(caps.0.unwrap().extra.is_empty());
+
+        let status = enforced.status().await.unwrap().result;
+        assert!(status.extra.is_empty());
+
+        let raw = enforced
+            .send_dap_request(RequestCommand::Threads, false, 1)
+            .await
+            .unwrap();
+        assert!(raw.extra.is_empty());
+        assert_eq!(
+            raw.body,
+            ResponseBody::Unknown(UnknownResponseBody {
+                command: "threads".to_owned(),
+                body: None,
+                extra: IndexMap::new(),
+            })
+        );
     }
 }

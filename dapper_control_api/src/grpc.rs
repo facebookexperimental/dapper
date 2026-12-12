@@ -931,6 +931,9 @@ pub struct DapperControlPlaneClient {
     interceptor: OverrideTokenInterceptor,
 }
 
+/// Connection timeout for control-plane gRPC endpoints.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl DapperControlPlaneClient {
     /// A client for the control plane listening on a known port.
     pub fn for_port(port: Port) -> Self {
@@ -960,18 +963,23 @@ impl DapperControlPlaneClient {
         }
     }
 
+    fn discover_port(
+        store: &SessionStore,
+        scope_id: &Option<ScopeId>,
+    ) -> anyhow::Result<(Port, Option<SessionId>)> {
+        let sessions: Vec<SessionInfo> = store.iter_active_sessions(scope_id.clone()).collect();
+        let session = resolve_unique_session(sessions, scope_id, None)?;
+        let port = session
+            .control_plane_port
+            .expect("resolve_unique_session guarantees control_plane_port is Some");
+        Ok((port, Some(session.session_id)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn resolve_port(&self) -> anyhow::Result<(Port, Option<SessionId>)> {
         match &self.target {
             ClientTarget::Port(p) => Ok((*p, None)),
-            ClientTarget::Discover { store, scope_id } => {
-                let sessions: Vec<SessionInfo> =
-                    store.iter_active_sessions(scope_id.clone()).collect();
-                let session = resolve_unique_session(sessions, scope_id, None)?;
-                let port = session
-                    .control_plane_port
-                    .expect("resolve_unique_session guarantees control_plane_port is Some");
-                Ok((port, Some(session.session_id)))
-            }
+            ClientTarget::Discover { store, scope_id } => Self::discover_port(store, scope_id),
         }
     }
 
@@ -982,36 +990,43 @@ impl DapperControlPlaneClient {
     }
 
     async fn get_client(&self) -> anyhow::Result<GrpcClient> {
-        let (port, proxy_session_id) = self.resolve_port()?;
+        let (port, proxy_session_id) = match &self.target {
+            ClientTarget::Port(p) => (*p, None),
+            ClientTarget::Discover { store, scope_id } => {
+                let store = store.clone();
+                let scope_id = scope_id.clone();
+                tokio::task::spawn_blocking(move || Self::discover_port(&store, &scope_id))
+                    .await
+                    .context("session discovery task failed")??
+            }
+        };
 
-        // Reuse cached connection if port matches
-        {
-            let cache = self.lock_cache();
+        // Check-and-insert under one lock so concurrent cold calls share a
+        // single lazy Channel rather than racing to create duplicates.
+        let (channel, created) = {
+            let mut cache = self.lock_cache();
             if let Some(cached) = cache.as_ref()
                 && cached.port == port.get()
             {
-                return Ok(control_plane_client(
-                    cached.channel.clone(),
-                    self.interceptor.clone(),
-                ));
+                (cached.channel.clone(), false)
+            } else {
+                let channel = Endpoint::try_from(format!("http://127.0.0.1:{}", port.get()))?
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .connect_lazy();
+                *cache = Some(CachedConnection {
+                    channel: channel.clone(),
+                    port: port.get(),
+                });
+                (channel, true)
             }
-        }
+        };
 
-        // Port changed or no cached connection, create new connection
-        tracing::info!(
-            port = port.get(),
-            proxy_session_id = proxy_session_id.as_ref().map(|s| s.as_str()).unwrap_or(""),
-            "Establishing gRPC connection to control plane"
-        );
-        let channel =
-            Endpoint::try_from(format!("http://127.0.0.1:{}", port.get()))?.connect_lazy();
-
-        {
-            let mut cache = self.lock_cache();
-            *cache = Some(CachedConnection {
-                channel: channel.clone(),
-                port: port.get(),
-            });
+        if created {
+            tracing::info!(
+                port = port.get(),
+                proxy_session_id = proxy_session_id.as_ref().map(|s| s.as_str()).unwrap_or(""),
+                "Establishing gRPC connection to control plane"
+            );
         }
 
         Ok(control_plane_client(channel, self.interceptor.clone()))
@@ -2406,6 +2421,34 @@ mod tests {
 
         let short = anyhow::anyhow!("short error");
         assert_eq!(error_status(&short).message(), "short error");
+    }
+
+    #[tokio::test]
+    async fn discover_client_offloads_store_scan_and_caches_channel() -> anyhow::Result<()> {
+        let server = serve(
+            None,
+            TestServer::new(Arc::new(AtomicBool::new(false))),
+            Policy::UNRESTRICTED,
+        )
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let store = SessionStore::at(dir.path());
+        let session =
+            SessionInfo::generate("discover-test".into(), Some(server.port), None, None, None);
+        store.save(&session)?;
+
+        let client = Arc::new(DapperControlPlaneClient::discover(store, None));
+        let (r1, r2) = tokio::join!(client.status(), client.status());
+        r1?;
+        r2?;
+
+        assert_eq!(
+            client.lock_cache().as_ref().map(|c| c.port),
+            Some(server.port.get())
+        );
+
+        server.shutdown(Duration::from_secs(1)).await;
+        Ok(())
     }
 
     #[test]

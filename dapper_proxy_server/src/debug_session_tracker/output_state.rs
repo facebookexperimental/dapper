@@ -4,15 +4,8 @@
 // LICENSE file in the root directory of this source tree.
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::fs::OpenOptions;
-use std::io::BufWriter;
-use std::io::ErrorKind;
-use std::io::Write;
-use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use dapper_dap_protocol::data_types::Seq;
 use dapper_dap_protocol::enums::OutputCategory;
@@ -20,9 +13,13 @@ use dapper_session::BufferedOutput;
 use dapper_session::OutputEvent;
 use dapper_session::SessionId;
 
+use super::history_writer::HistoryWriter;
+use super::history_writer::MAX_PENDING_HISTORY_BYTES;
+use super::history_writer::PendingHistoryFlush;
+use super::history_writer::open_history_file;
+
 const MAX_EVENT_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_BUFFERED_OUTPUT_BYTES: usize = 64 * 1024;
-const HISTORY_FILE_ATTEMPTS: usize = 8;
 const TRUNCATED_SUFFIX: &str = "... [truncated]";
 
 fn get_dapper_output_dir() -> PathBuf {
@@ -44,56 +41,14 @@ fn truncate_event_output(output: &str, max_bytes: usize) -> String {
     truncated
 }
 
-fn open_history_file(dir: &Path, session_id: &SessionId) -> std::io::Result<(PathBuf, File)> {
-    dapper_session::validate_session_id_for_filename(session_id)
-        .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
-    dapper_session::ensure_private_dir(dir).map_err(std::io::Error::other)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    for attempt in 0..HISTORY_FILE_ATTEMPTS {
-        let filename = if attempt == 0 {
-            format!("{session_id}.log")
-        } else {
-            format!(
-                "{session_id}-{}-{}.log",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )
-        };
-        let path = dir.join(filename);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-
-    Err(std::io::Error::new(
-        ErrorKind::AlreadyExists,
-        format!(
-            "Could not create a unique output history file in {}",
-            dir.display()
-        ),
-    ))
-}
-
 /// Encapsulates output messages from the debugger (stdout, stderr, console).
-/// Writes output to a file so agents can read more if needed.
+/// Writes output to a file via a dedicated background thread so agents can read
+/// more if needed.
 /// Maintains a bounded buffer of output events (capped by both event count and
 /// RAM bytes) that is cleared after each context response.
 #[derive(Debug)]
 pub(super) struct OutputState {
-    output_dir: PathBuf,
-    session_id: SessionId,
-    output_file_path: Option<PathBuf>,
-    history_file: HistoryFile,
+    history: Arc<HistoryWriter>,
     disabled: bool,
     max_buffer_size: usize,
     max_event_bytes: usize,
@@ -105,25 +60,26 @@ pub(super) struct OutputState {
     total_count: usize,
 }
 
-#[derive(Debug)]
-enum HistoryFile {
-    Unopened,
-    Open(BufWriter<File>),
-    Failed,
-}
-
 impl OutputState {
     pub fn new(session_id: &SessionId, max_output_lines: usize) -> Self {
         Self::with_dir(session_id, max_output_lines, get_dapper_output_dir())
     }
 
     fn with_dir(session_id: &SessionId, max_output_lines: usize, output_dir: PathBuf) -> Self {
+        let disabled = max_output_lines == 0;
+        let history = if disabled {
+            HistoryWriter::disabled(output_dir, session_id.clone())
+        } else {
+            HistoryWriter::new(
+                output_dir,
+                session_id.clone(),
+                MAX_PENDING_HISTORY_BYTES,
+                Box::new(open_history_file),
+            )
+        };
         Self {
-            output_dir,
-            session_id: session_id.clone(),
-            output_file_path: None,
-            history_file: HistoryFile::Unopened,
-            disabled: max_output_lines == 0,
+            history,
+            disabled,
             max_buffer_size: max_output_lines,
             max_event_bytes: MAX_EVENT_OUTPUT_BYTES,
             max_buffered_bytes: MAX_BUFFERED_OUTPUT_BYTES,
@@ -135,29 +91,18 @@ impl OutputState {
         }
     }
 
-    fn flush(&mut self) {
-        if let HistoryFile::Open(writer) = &mut self.history_file
-            && let Err(e) = writer.flush()
-        {
-            tracing::warn!(
-                path = ?self.output_file_path,
-                error = %e,
-                "Failed to flush output history file; disabling history file"
-            );
-            self.history_file = HistoryFile::Failed;
-        }
-    }
-
-    /// Buffer an output event for the context footer and append it to the history file.
-    /// Only the first history file error is returned; the file is abandoned after it.
-    pub fn add_output(
+    /// Buffer an output event for the context footer (capped in RAM) and queue
+    /// the full line for the background history writer without doing disk I/O.
+    /// Returns a [`HistoryWriter`] handle when the caller should ensure the
+    /// background writer thread is started after dropping the tracker mutex.
+    pub fn buffer_output(
         &mut self,
         output: &str,
         category: Option<&OutputCategory>,
         dap_seq: Seq,
-    ) -> std::io::Result<()> {
+    ) -> Option<Arc<HistoryWriter>> {
         if self.disabled {
-            return Ok(());
+            return None;
         }
 
         let head_capacity = self.max_buffer_size / 2;
@@ -208,35 +153,12 @@ impl OutputState {
 
         self.total_count += 1;
 
-        let written = self.write_history(output, category, dap_seq);
-        if written.is_err() {
-            self.history_file = HistoryFile::Failed;
-        }
-        written
-    }
-
-    fn write_history(
-        &mut self,
-        output: &str,
-        category: Option<&OutputCategory>,
-        dap_seq: Seq,
-    ) -> std::io::Result<()> {
-        if matches!(self.history_file, HistoryFile::Unopened) {
-            let (path, file) = open_history_file(&self.output_dir, &self.session_id)?;
-            self.output_file_path = Some(path);
-            self.history_file = HistoryFile::Open(BufWriter::new(file));
-        }
-        if let HistoryFile::Open(writer) = &mut self.history_file {
-            let category_str = category.map(|c| c.as_ref()).unwrap_or("unspecified");
-            write!(writer, "[seq:{} {}] {}", dap_seq, category_str, output)?;
-        }
-        Ok(())
-    }
-
-    pub fn history_file_path(&self) -> Option<&Path> {
-        match self.history_file {
-            HistoryFile::Open(_) => self.output_file_path.as_deref(),
-            HistoryFile::Unopened | HistoryFile::Failed => None,
+        let category_str = category.map_or("unspecified", |c| c.as_ref());
+        let formatted = format!("[seq:{} {}] {}", dap_seq, category_str, output);
+        if self.history.enqueue_line(formatted) {
+            Some(Arc::clone(&self.history))
+        } else {
+            None
         }
     }
 
@@ -244,27 +166,46 @@ impl OutputState {
         self.total_count > 0
     }
 
-    pub fn take_buffered_output(&mut self) -> BufferedOutput {
-        self.flush();
+    pub fn take_buffered_output(&mut self) -> (BufferedOutput, PendingHistoryFlush) {
         let total_count = self.total_count;
         self.total_count = 0;
         self.head_bytes = 0;
         self.tail_bytes = 0;
-        BufferedOutput {
+        let buffered = BufferedOutput {
             head: std::mem::take(&mut self.head),
             tail: self.tail.drain(..).collect(),
             total_count,
             ..Default::default()
-        }
+        };
+        (buffered, self.history.pending_flush())
     }
 }
 
 #[cfg(test)]
 impl OutputState {
+    pub fn add_output(
+        &mut self,
+        output: &str,
+        category: Option<&OutputCategory>,
+        dap_seq: Seq,
+    ) -> std::io::Result<()> {
+        if let Some(writer) = self.buffer_output(output, category, dap_seq) {
+            writer.ensure_thread_started();
+        }
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Option<PathBuf> {
+        self.history.flush_through(self.history.current_seq())
+    }
+
+    pub fn history_file_path(&self) -> Option<PathBuf> {
+        self.history.active_path()
+    }
     pub fn output_file_path(&self) -> PathBuf {
-        self.output_file_path
-            .clone()
-            .unwrap_or_else(|| self.output_dir.join(format!("{}.log", self.session_id)))
+        self.history
+            .active_path()
+            .unwrap_or_else(|| self.history.default_path())
     }
 
     pub fn buffer_len(&self) -> usize {
@@ -273,21 +214,21 @@ impl OutputState {
 
     /// Returns true if there is any output (file exists and has content)
     pub fn has_any(&mut self) -> bool {
-        self.flush();
-        self.output_file_path
-            .as_ref()
-            .and_then(|p| p.metadata().ok())
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
+        let Some(path) = self.flush() else {
+            return false;
+        };
+        path.metadata().map(|m| m.len() > 0).unwrap_or(false)
     }
 
     pub fn read_last_lines(&mut self, max_lines: usize) -> std::io::Result<String> {
-        self.flush();
-        let path = self.output_file_path.as_ref().ok_or_else(|| {
-            std::io::Error::new(ErrorKind::NotFound, "output history file unavailable")
+        let path = self.flush().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "output history file unavailable",
+            )
         })?;
 
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(&path)?;
         let lines: Vec<&str> = content.lines().collect();
 
         let start_idx = lines.len().saturating_sub(max_lines);
@@ -296,8 +237,7 @@ impl OutputState {
     }
 
     pub fn cleanup(&mut self) {
-        self.history_file = HistoryFile::Unopened;
-        if let Some(path) = self.output_file_path.take()
+        if let Some(path) = self.history.close_and_path()
             && path.exists()
             && let Err(e) = std::fs::remove_file(&path)
         {
@@ -336,7 +276,7 @@ mod tests {
         assert!(output_state.has_any());
         assert_eq!(
             output_state.history_file_path(),
-            Some(output_state.output_file_path().as_path())
+            Some(output_state.output_file_path())
         );
 
         // Read last lines
@@ -401,13 +341,10 @@ mod tests {
         std::fs::write(&not_a_directory, "").unwrap();
         let mut output_state = OutputState::with_dir(&session_id, 20, not_a_directory.clone());
 
-        assert!(output_state.add_output("Event 1\n", None, Seq(1)).is_err());
-        assert!(
-            output_state.add_output("Event 2\n", None, Seq(2)).is_ok(),
-            "only the first history file error should be reported"
-        );
+        output_state.add_output("Event 1\n", None, Seq(1)).unwrap();
+        output_state.add_output("Event 2\n", None, Seq(2)).unwrap();
+        assert_eq!(take_and_flush(&mut output_state).total_count, 2);
         assert_eq!(output_state.history_file_path(), None);
-        assert_eq!(output_state.take_buffered_output().total_count, 2);
 
         std::fs::remove_file(&not_a_directory).unwrap();
     }
@@ -427,7 +364,7 @@ mod tests {
                 .unwrap();
         }
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 5);
         assert_eq!(buffered.head.len(), 5);
         assert!(buffered.tail.is_empty());
@@ -439,6 +376,12 @@ mod tests {
 
         // Cleanup
         output_state.cleanup();
+    }
+
+    fn take_and_flush(state: &mut OutputState) -> BufferedOutput {
+        let (buffered, pending_flush) = state.take_buffered_output();
+        let _ = pending_flush.flush();
+        buffered
     }
 
     fn make_test_session_id(label: &str) -> SessionId {
@@ -470,7 +413,7 @@ mod tests {
 
         assert_eq!(output_state.buffer_len(), 10);
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 10);
         assert_eq!(buffered.head.len(), 2);
         assert_eq!(buffered.tail.len(), 2);
@@ -508,7 +451,7 @@ mod tests {
 
         assert_eq!(output_state.buffer_len(), 5);
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 5);
         let all_events: Vec<_> = buffered.head.iter().chain(buffered.tail.iter()).collect();
         assert_eq!(all_events.len(), 5);
@@ -534,7 +477,7 @@ mod tests {
                 .unwrap();
         }
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 10);
         assert_eq!(buffered.head.len(), 2);
         assert_eq!(buffered.tail.len(), 2);
@@ -558,7 +501,7 @@ mod tests {
 
         assert_eq!(output_state.buffer_len(), 3);
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 3);
         let all_events: Vec<_> = buffered.head.iter().chain(buffered.tail.iter()).collect();
         assert_eq!(all_events.len(), 3);
@@ -584,7 +527,7 @@ mod tests {
                 .unwrap();
         }
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 5);
         assert!(buffered.head.is_empty());
         assert_eq!(buffered.tail.len(), 1);
@@ -602,7 +545,7 @@ mod tests {
             .add_output("Event 1\n", Some(&OutputCategory::Stdout), Seq(1))
             .unwrap();
 
-        assert_eq!(output_state.take_buffered_output().total_count, 1);
+        assert_eq!(take_and_flush(&mut output_state).total_count, 1);
         output_state.cleanup();
     }
 
@@ -621,7 +564,7 @@ mod tests {
                 .unwrap();
         }
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         assert_eq!(buffered.total_count, 4);
         assert_eq!(buffered.head.len(), 2);
         assert_eq!(buffered.tail.len(), 2);
@@ -654,7 +597,7 @@ mod tests {
                 .unwrap();
         }
 
-        let buffered = output_state.take_buffered_output();
+        let buffered = take_and_flush(&mut output_state);
         let path = output_state
             .history_file_path()
             .expect("history file should exist")
@@ -696,9 +639,8 @@ mod tests {
             .add_output("secret line\n", Some(&OutputCategory::Stdout), Seq(1))
             .unwrap();
         let path = output_state
-            .history_file_path()
-            .expect("history file should be created")
-            .to_path_buf();
+            .flush()
+            .expect("history file should be created");
 
         let dir_mode = std::fs::symlink_metadata(&out_dir)
             .unwrap()
@@ -717,11 +659,10 @@ mod tests {
         std::fs::write(&escape_target, "keep").unwrap();
         let bad_id: SessionId = "../escape".into();
         let mut bad_state = OutputState::with_dir(&bad_id, 20, out_dir);
-        assert!(
-            bad_state
-                .add_output("should stay in ram only\n", None, Seq(1))
-                .is_err()
-        );
+        bad_state
+            .add_output("should stay in ram only\n", None, Seq(1))
+            .unwrap();
+        assert_eq!(bad_state.flush(), None);
         assert_eq!(bad_state.history_file_path(), None);
         bad_state.cleanup();
         assert_eq!(

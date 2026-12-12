@@ -6,10 +6,10 @@
 mod breakpoint_state;
 mod exception_filter_state;
 mod execution_state;
+mod history_writer;
 mod output_state;
 mod tracker_inner;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -484,20 +484,14 @@ impl DebugSessionTracker {
     fn track_output_event(&self, event: &Event) {
         if let EventKind::Output(output) = &event.event {
             let dap_seq = event.seq;
-            self.with_inner(|inner| {
-                if let Err(e) =
-                    inner
-                        .output_state
-                        .add_output(&output.output, output.category.as_ref(), dap_seq)
-                {
-                    tracing::warn!(
-                        error = %e,
-                        event = "output",
-                        dap_seq = dap_seq.as_i64(),
-                        "Failed to write output to file"
-                    );
-                }
+            let history_writer = self.with_inner(|inner| {
+                inner
+                    .output_state
+                    .buffer_output(&output.output, output.category.as_ref(), dap_seq)
             });
+            if let Some(writer) = history_writer {
+                writer.ensure_thread_started();
+            }
         }
     }
 
@@ -525,7 +519,7 @@ impl DebugSessionTracker {
             breakpoints,
             installed_exception_filters,
             output,
-            output_history_file,
+            pending_history_flush,
         ) = self.with_inner(|inner| {
             let session = if ctx.show_session {
                 inner.session_info.clone()
@@ -551,14 +545,10 @@ impl DebugSessionTracker {
                 Vec::new()
             };
 
-            let (output, output_history_file) =
+            let (output, pending_history_flush) =
                 if ctx.max_output_lines > 0 && inner.output_state.has_buffered_output() {
-                    let path = inner
-                        .output_state
-                        .history_file_path()
-                        .map(Path::to_path_buf);
-                    let buffered = inner.output_state.take_buffered_output();
-                    (buffered, path)
+                    let (buffered, flush) = inner.output_state.take_buffered_output();
+                    (buffered, Some(flush))
                 } else {
                     (Default::default(), None)
                 };
@@ -570,11 +560,14 @@ impl DebugSessionTracker {
                 breakpoints,
                 installed_exception_filters,
                 output,
-                output_history_file,
+                pending_history_flush,
             )
         });
 
-        // Filesystem I/O happens here, outside the lock.
+        // Filesystem I/O happens here, outside the lock. Flush buffered output
+        // before advertising its path so a failed flush returns None.
+        let output_history_file =
+            pending_history_flush.and_then(history_writer::PendingHistoryFlush::flush);
         let other_sessions = match (&self.sessions, ctx.show_sessions) {
             (Some(store), true) => store
                 .iter_active_sessions(scope_id)
@@ -983,6 +976,46 @@ mod tests {
                 panic!("Intentional test failure: failed to get inner lock: {}", e);
             }
         }
+    }
+
+    #[test]
+    fn test_response_context_flushes_output_to_disk_before_advertising_path() {
+        let session_id: SessionId = format!(
+            "test-ctx-flush-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+        .into();
+        let tracker = test_tracker_with_id(session_id);
+
+        for i in 1..=3 {
+            let event = Event {
+                seq: Seq(200 + i),
+                event: EventKind::Output(OutputEventBody {
+                    category: Some(OutputCategory::Stdout),
+                    output: format!("Flushed line {i}\n"),
+                    ..Default::default()
+                }),
+            };
+            tracker.track_message_to_client(&Message::Event(event));
+        }
+
+        let ctx = tracker.response_context().expect("context enabled");
+        assert_eq!(ctx.output.total_count, 3);
+        let history_path = ctx
+            .output_history_file
+            .expect("response_context should advertise flushed output history file");
+        let on_disk = std::fs::read_to_string(&history_path).expect("history file readable");
+        for i in 1..=3 {
+            assert!(
+                on_disk.contains(&format!("Flushed line {i}")),
+                "output must already be flushed on disk when response_context returns: {on_disk}"
+            );
+        }
+
+        tracker.inner.lock().unwrap().output_state.cleanup();
     }
 
     #[test]

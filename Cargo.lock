@@ -664,6 +664,7 @@ dependencies = [
  "derive_more",
  "dirs",
  "indexmap 2.14.2",
+ "libc",
  "schemars 1.2.3",
  "serde",
  "serde_json",

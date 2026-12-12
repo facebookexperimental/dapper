@@ -16,6 +16,7 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::net::ToSocketAddrs;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::AtomicU64;
@@ -101,6 +102,72 @@ pub fn get_user_temp_dir() -> PathBuf {
     {
         base.join("dapper")
     }
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: POSIX `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Create `dir` (and any missing parents) with mode `0700` on Unix, and when it
+/// already exists verify it is a real, current-user-owned directory rather than
+/// a symlink or another user's directory, tightening loose permissions to `0700`.
+pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+
+        let meta = fs::symlink_metadata(dir)
+            .with_context(|| format!("Failed to inspect directory: {}", dir.display()))?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Refusing to use symlinked directory: {}", dir.display());
+        }
+        if !meta.is_dir() {
+            anyhow::bail!("Path is not a directory: {}", dir.display());
+        }
+        if meta.uid() != current_uid() {
+            anyhow::bail!(
+                "Directory {} is not owned by the current user",
+                dir.display()
+            );
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("Failed to set 0700 permissions on {}", dir.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Reject `session_id` values that could escape a parent directory or form an
+/// invalid filename when embedded into a per-session artifact path.
+pub fn validate_session_id_for_filename(session_id: &SessionId) -> anyhow::Result<()> {
+    let id = session_id.as_str();
+    if id.is_empty()
+        || id == "."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains(':')
+        || id.contains("..")
+        || id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        anyhow::bail!("Invalid session id for filename: {id:?}");
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -834,6 +901,58 @@ mod tests {
             !path.exists(),
             "an unparsable session file should be deleted"
         );
+    }
+
+    #[test]
+    fn validate_session_id_for_filename_rejects_traversal_and_accepts_normal_ids() {
+        assert!(validate_session_id_for_filename(&SessionId::from("abc-123_XYZ")).is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "sub/dir",
+            "sub\\dir",
+            "C:secrets",
+            "id:stream",
+            "bad\0id",
+            "bad\nid",
+        ] {
+            assert!(
+                validate_session_id_for_filename(&SessionId::from(bad)).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_sets_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = isolated_store();
+        ensure_private_dir(&store.dir).unwrap();
+        let mode = fs::symlink_metadata(&store.dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&store.dir).unwrap();
+        let tightened = fs::symlink_metadata(&store.dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened, 0o700);
+
+        let target = store.dir.join("real");
+        fs::create_dir(&target).unwrap();
+        let link = store.dir.join("symlink_dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
     }
 
     #[test]

@@ -16,6 +16,7 @@ dapper_dap_protocol = { path = "../dapper_dap_protocol" }
 derive_more = { version = "2.1.1", features = ["full"] }
 dirs = "7.0"
 indexmap = { version = "2.14.2", features = ["serde"] }
+libc = "0.2.191"
 schemars = { version = "1.2.3", features = ["indexmap2"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }

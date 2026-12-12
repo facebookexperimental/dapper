@@ -265,14 +265,19 @@ pub(crate) fn teardown_hook(teardown: ChildTeardown) -> ChildTeardownHook {
 /// session/group leader, so its pgid equals its pid). `ESRCH` (the group is
 /// already gone) is treated as success.
 fn signal_child_group(pid: u32, signal: libc::c_int) {
+    if pid <= 1 {
+        warn!("refusing to signal process group for invalid child pid {pid}");
+        return;
+    }
     // Negate the pid to target the process group. Linux pids fit in i32; if one
     // somehow doesn't, skip rather than wrap into a bogus target.
     let Ok(pid) = i32::try_from(pid) else {
         warn!("child pid {pid} exceeds i32::MAX; skipping group signal");
         return;
     };
-    // SAFETY: `kill` with a negative pid targets a process group and has no
-    // memory-safety preconditions; we inspect errno for anything but ESRCH.
+    // SAFETY: `pid > 1`, so `-pid < -1` targets that process group and never 0
+    // (the caller's own group) or -1 (every signalable process); we inspect
+    // errno for anything but ESRCH.
     let rc = unsafe { libc::kill(-pid, signal) };
     if rc == -1 {
         let err = std::io::Error::last_os_error();
@@ -770,20 +775,30 @@ where
     });
 }
 
+/// Drain lines from the structured events pipe, logging valid [`ProgressEvent`]s
+/// and only the error and byte length for unparsable lines so raw payloads
+/// (which may carry plaintext `override_token`s) are never written to logs.
+fn drain_events(reader: impl std::io::BufRead, pid: u32) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        match serde_json::from_str::<ProgressEvent>(&line) {
+            Ok(event) => debug!(pid, ?event, "child progress event"),
+            Err(error) => debug!(
+                pid,
+                bytes = line.len(),
+                %error,
+                "ignoring unparsable child events line"
+            ),
+        }
+    }
+}
+
 /// Drain the structured events pipe: parse each line as a [`ProgressEvent`] and
 /// log it. Runs on a blocking thread because it reads the pipe to EOF. Owns the
 /// read end (closed when it drops at EOF).
 fn spawn_events_drain(reader: std::io::PipeReader, pid: u32) {
     tokio::task::spawn_blocking(move || {
-        use std::io::BufRead;
-        let reader = std::io::BufReader::new(reader);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            match serde_json::from_str::<ProgressEvent>(&line) {
-                Ok(event) => debug!(pid, ?event, "child progress event"),
-                Err(_) => debug!(pid, "child events line: {line}"),
-            }
-        }
+        drain_events(std::io::BufReader::new(reader), pid);
     });
 }
 
@@ -1529,6 +1544,72 @@ mod tests {
         assert!(
             !config_path.exists(),
             "teardown must remove the child's temp config"
+        );
+    }
+
+    fn capture_debug_logs(run: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = LogBuf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn drain_events_omits_raw_line_on_parse_error() {
+        let secret = "override-token-deadbeef9999";
+        let line = format!(r#"{{"stage":"DAPPER_READY","override_token":"{secret}"}}"#);
+        let input = format!("{line}\n");
+
+        let logged = capture_debug_logs(|| {
+            drain_events(std::io::Cursor::new(input.as_bytes()), 42);
+        });
+
+        assert!(
+            !logged.contains(secret),
+            "unparsable events line must not leak secrets into logs: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("bytes={}", line.len())),
+            "parse error log should record the line byte length: {logged}"
+        );
+        assert!(
+            logged.contains("error="),
+            "parse error log should record the parse error: {logged}"
+        );
+    }
+
+    #[test]
+    fn signal_child_group_rejects_pid_zero_and_one() {
+        let logged = capture_debug_logs(|| {
+            signal_child_group(0, libc::SIGKILL);
+            signal_child_group(1, libc::SIGKILL);
+        });
+
+        assert!(
+            logged.contains("invalid child pid 0"),
+            "pid 0 must be rejected without calling kill: {logged}"
+        );
+        assert!(
+            logged.contains("invalid child pid 1"),
+            "pid 1 must be rejected without calling kill: {logged}"
         );
     }
 }

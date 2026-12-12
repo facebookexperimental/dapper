@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::File;
 use std::fs::{self};
 use std::io::BufWriter;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -100,6 +101,48 @@ pub fn get_user_temp_dir() -> PathBuf {
     {
         base.join("dapper")
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat_is_alive(stat: &str) -> bool {
+    // `/proc/{pid}/stat` formats `<pid> (<comm>) <state> ...`; `<comm>` may
+    // contain spaces or `)`, so split on the last `)` to locate `<state>`.
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let state = rest.trim_start().as_bytes().first().copied();
+    !matches!(state, None | Some(b'Z') | Some(b'X') | Some(b'x'))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat_read_is_alive(result: std::io::Result<String>) -> bool {
+    match result {
+        Ok(stat) => proc_stat_is_alive(&stat),
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        // Reading `/proc/{pid}/stat` mid-exit can also return ESRCH (3) on Linux.
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(3) => false,
+        // Conservatively assume alive on permission or I/O errors, matching
+        // the macOS and Windows branches.
+        Err(_) => true,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn tasklist_csv_contains_pid(stdout: &str, pid: u32) -> bool {
+    let target = pid.to_string();
+    stdout.lines().any(|line| {
+        let Some(rest) = line.trim().strip_prefix('"') else {
+            return false;
+        };
+        let Some((_, after_image)) = rest.split_once("\",\"") else {
+            return false;
+        };
+        let Some((pid_field, _)) = after_image.split_once('"') else {
+            return false;
+        };
+        pid_field == target
+    })
 }
 
 /// Resolve a `(host, port)` pair to a `SocketAddr` via the standard
@@ -229,17 +272,17 @@ impl SessionInfo {
     fn is_process_alive(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            std::path::Path::new(&format!("/proc/{}", self.pid)).exists()
+            proc_stat_read_is_alive(fs::read_to_string(format!("/proc/{}/stat", self.pid)))
         }
 
         #[cfg(target_os = "windows")]
         {
             use std::process::Command;
             let output = Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {}", self.pid), "/NH"])
+                .args(["/FI", &format!("PID eq {}", self.pid), "/FO", "CSV", "/NH"])
                 .output();
             match output {
-                Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&self.pid.to_string()),
+                Ok(o) => tasklist_csv_contains_pid(&String::from_utf8_lossy(&o.stdout), self.pid),
                 Err(_) => true, // conservatively assume alive
             }
         }
@@ -267,7 +310,10 @@ impl SessionInfo {
             None => false,
             Some(port) => {
                 let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port.get());
-                TcpListener::bind(addr).is_err()
+                matches!(
+                    TcpListener::bind(addr),
+                    Err(err) if err.kind() == ErrorKind::AddrInUse
+                )
             }
         }
     }
@@ -468,8 +514,27 @@ impl SessionStore {
         scope_id: Option<ScopeId>,
         session_id: &SessionId,
     ) -> Option<SessionInfo> {
-        self.iter_active_sessions(scope_id)
-            .find(|s| s.session_id == *session_id)
+        self.iter_sessions().find_map(|session| {
+            if let Some(ref filter_scope) = scope_id
+                && session.scope_id.as_ref() != Some(filter_scope)
+            {
+                return None;
+            }
+            if session.session_id != *session_id {
+                return None;
+            }
+            if !session.is_active() {
+                if let Err(e) = self.delete(&session) {
+                    tracing::warn!(
+                        "Failed to delete stale session file for pid {}: {}",
+                        session.pid,
+                        e
+                    );
+                }
+                return None;
+            }
+            Some(session)
+        })
     }
 }
 
@@ -768,6 +833,121 @@ mod tests {
         assert!(
             !path.exists(),
             "an unparsable session file should be deleted"
+        );
+    }
+
+    #[test]
+    fn proc_stat_is_alive_rejects_zombies_and_handles_parens_in_comm() {
+        assert!(proc_stat_is_alive("1234 (dapper) S 1 1234 1234 0 -1"));
+        assert!(proc_stat_is_alive("1234 (my (app) v2) R 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (dapper) Z 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (my (app)) Z 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (dapper) X 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("malformed"));
+    }
+
+    #[test]
+    fn proc_stat_read_is_alive_assumes_alive_on_non_not_found_errors() {
+        assert!(proc_stat_read_is_alive(Ok(
+            "1234 (dapper) S 1 1234 1234 0 -1".to_string()
+        )));
+        assert!(!proc_stat_read_is_alive(Ok(
+            "1234 (dapper) Z 1 1234 1234 0 -1".to_string()
+        )));
+        assert!(!proc_stat_read_is_alive(Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            "no such process",
+        ))));
+        assert!(proc_stat_read_is_alive(Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "hidepid",
+        ))));
+        assert!(proc_stat_read_is_alive(Err(std::io::Error::other(
+            "transient io error",
+        ))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_zombie_process_is_not_alive() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+
+        let stat_path = format!("/proc/{pid}/stat");
+        let mut became_zombie = false;
+        for _ in 0..100 {
+            if let Ok(stat) = fs::read_to_string(&stat_path)
+                && !proc_stat_is_alive(&stat)
+            {
+                became_zombie = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut session = SessionInfo::generate("zombie".into(), None, None, None, None);
+        session.pid = pid;
+        assert!(became_zombie, "unreaped child should enter zombie state");
+        assert!(
+            !session.is_process_alive(),
+            "zombie process must not be treated as alive"
+        );
+
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn tasklist_csv_contains_pid_matches_exact_pid_field() {
+        let sample = "\"dapper.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n";
+        assert!(tasklist_csv_contains_pid(sample, 1234));
+        assert!(
+            !tasklist_csv_contains_pid(sample, 123),
+            "substring of another pid must not match"
+        );
+        assert!(
+            !tasklist_csv_contains_pid(
+                "\"dapper_123.exe\",\"999\",\"Console\",\"1\",\"123 K\"\r\n",
+                123
+            ),
+            "pid appearing in image name or memory column must not match"
+        );
+        assert!(tasklist_csv_contains_pid(
+            "\"my,app.exe\",\"42\",\"Console\",\"1\",\"1,024 K\"\r\n",
+            42
+        ));
+        assert!(!tasklist_csv_contains_pid(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            42
+        ));
+    }
+
+    #[test]
+    fn find_active_session_with_id_checks_id_before_is_active() {
+        let store = isolated_store();
+        let listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+
+        let unrelated_stale = SessionInfo::generate("aaa-stale".into(), None, None, None, None);
+        let stale_path = store.save(&unrelated_stale).unwrap();
+
+        let target = SessionInfo::generate(
+            "zzz-target".into(),
+            Port::try_new(listener.local_addr().unwrap().port()),
+            None,
+            None,
+            None,
+        );
+        store.save(&target).unwrap();
+
+        let found = store
+            .find_active_session_with_id(None, &target.session_id)
+            .expect("target session should be found");
+        assert_eq!(found.session_id, target.session_id);
+        assert!(
+            stale_path.exists(),
+            "unrelated sessions must not be probed or deleted when searching by id"
         );
     }
 

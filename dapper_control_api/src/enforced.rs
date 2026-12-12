@@ -20,6 +20,7 @@ use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::events::ExitedEventBody;
 use dapper_dap_protocol::events::StoppedEventBody;
 use dapper_dap_protocol::requests::RequestCommand;
+use dapper_session::BreakpointInfo;
 use dapper_session::BufferedOutput;
 use dapper_session::CapabilitiesResult;
 use dapper_session::ExecutionStateSummary;
@@ -30,6 +31,7 @@ use dapper_session::NavigationType;
 use dapper_session::RawDapResult;
 use dapper_session::ResponseContext;
 use dapper_session::ScopesResult;
+use dapper_session::SessionInfo;
 use dapper_session::SetBreakpointsResult;
 use dapper_session::SetExceptionBreakpointsResult;
 use dapper_session::SetVariableResult;
@@ -112,9 +114,74 @@ fn result_without_values<R>(
     }
 }
 
+/// `session` without `debugger_args` or `command_line_args`, which may carry
+/// debuggee environment secrets and launch arguments.
+fn session_without_values(session: SessionInfo) -> SessionInfo {
+    let SessionInfo {
+        session_id,
+        pid,
+        control_plane_port,
+        started_at,
+        command_line_args: _,
+        current_working_directory,
+        scope_id,
+        request_type,
+        session_type,
+        program_path,
+        debuggee_process_id,
+        debugger_args: _,
+        parent_session_id,
+    } = session;
+    SessionInfo {
+        session_id,
+        pid,
+        control_plane_port,
+        started_at,
+        command_line_args: Vec::new(),
+        current_working_directory,
+        scope_id,
+        request_type,
+        session_type,
+        program_path,
+        debuggee_process_id,
+        debugger_args: None,
+        parent_session_id,
+    }
+}
+
+fn breakpoint_without_values(breakpoint: BreakpointInfo) -> BreakpointInfo {
+    let BreakpointInfo {
+        line,
+        verified,
+        id,
+        column,
+        condition,
+        hit_condition,
+        log_message,
+        mode,
+        message: _,
+        requested,
+        extra: _,
+    } = breakpoint;
+    BreakpointInfo {
+        line,
+        verified,
+        id,
+        column,
+        condition,
+        hit_condition,
+        log_message,
+        mode,
+        message: None,
+        requested,
+        extra: Default::default(),
+    }
+}
+
 /// `context` without what the program printed, what the adapter said about
-/// why it stopped, which may quote its data, and fields this dapper does not
-/// know, which could hold anything.
+/// why it stopped, which may quote its data, launch arguments or environment
+/// secrets in session metadata, and fields this dapper does not know, which
+/// could hold anything.
 fn context_without_values(context: ResponseContext) -> ResponseContext {
     let ResponseContext {
         session,
@@ -127,15 +194,26 @@ fn context_without_values(context: ResponseContext) -> ResponseContext {
         extra: _,
     } = context;
     ResponseContext {
-        session,
-        other_sessions,
+        session: session.map(session_without_values),
+        other_sessions: other_sessions
+            .into_iter()
+            .map(session_without_values)
+            .collect(),
         execution_state: execution_state.map(
             |VersionedExecutionStateSummary { version, state }| VersionedExecutionStateSummary {
                 version,
                 state: state_without_values(state),
             },
         ),
-        breakpoints,
+        breakpoints: breakpoints
+            .into_iter()
+            .map(|(path, bps)| {
+                (
+                    path,
+                    bps.into_iter().map(breakpoint_without_values).collect(),
+                )
+            })
+            .collect(),
         installed_exception_filters,
         output: BufferedOutput::default(),
         output_history_file: None,
@@ -660,6 +738,58 @@ mod tests {
         ] {
             assert!(logged.contains(field), "`{field}` should be in: {logged}");
         }
+    }
+
+    #[test]
+    fn context_without_values_strips_session_secrets_and_breakpoint_messages() {
+        let make_session = |id: &str| SessionInfo {
+            session_id: id.into(),
+            pid: 42,
+            control_plane_port: None,
+            started_at: 100,
+            command_line_args: vec!["dapper".to_owned(), "--secret=hunter2".to_owned()],
+            current_working_directory: None,
+            scope_id: None,
+            request_type: Some(dapper_session::RequestType::Launch),
+            session_type: Some("debugpy".to_owned()),
+            program_path: Some("/src/pay.py".to_owned()),
+            debuggee_process_id: None,
+            debugger_args: Some(json!({"env": {"API_KEY": "secret-key"}})),
+            parent_session_id: None,
+        };
+        let context = ResponseContext {
+            session: Some(make_session("primary")),
+            other_sessions: vec![make_session("secondary")],
+            breakpoints: HashMap::from([(
+                "/src/pay.py".to_owned(),
+                vec![BreakpointInfo {
+                    line: 12,
+                    verified: false,
+                    message: Some("condition failed with card 4111".to_owned()),
+                    extra: unknown_fields(),
+                    ..Default::default()
+                }],
+            )]),
+            ..Default::default()
+        };
+
+        let stripped = context_without_values(context);
+
+        let session = stripped.session.expect("primary session stays");
+        assert_eq!(session.session_id, "primary".into());
+        assert_eq!(session.program_path.as_deref(), Some("/src/pay.py"));
+        assert!(session.command_line_args.is_empty());
+        assert!(session.debugger_args.is_none());
+
+        assert_eq!(stripped.other_sessions.len(), 1);
+        assert_eq!(stripped.other_sessions[0].session_id, "secondary".into());
+        assert!(stripped.other_sessions[0].command_line_args.is_empty());
+        assert!(stripped.other_sessions[0].debugger_args.is_none());
+
+        let bp = &stripped.breakpoints["/src/pay.py"][0];
+        assert_eq!(bp.line, 12);
+        assert!(bp.message.is_none());
+        assert!(bp.extra.is_empty());
     }
 
     #[test]

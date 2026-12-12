@@ -6,7 +6,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::fs::{self};
 use std::io::BufWriter;
 use std::io::ErrorKind;
@@ -423,22 +423,20 @@ impl SessionStore {
         Self { dir: dir.into() }
     }
 
-    fn file_path(&self, session: &SessionInfo) -> PathBuf {
+    fn file_path(&self, session: &SessionInfo) -> anyhow::Result<PathBuf> {
+        validate_session_id_for_filename(&session.session_id)?;
         let filename = format!(
             "dapper_proxy_{}_{}_{}.json",
             session.started_at, session.pid, session.session_id
         );
-        self.dir.join(filename)
+        Ok(self.dir.join(filename))
     }
 
     pub fn save(&self, session: &SessionInfo) -> anyhow::Result<PathBuf> {
-        let file_path = self.file_path(session);
+        let file_path = self.file_path(session)?;
 
-        // Ensure the directory exists before writing
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create session dir: {}", parent.display()))?;
-        }
+        ensure_private_dir(&self.dir)
+            .with_context(|| format!("Failed to prepare session dir: {}", self.dir.display()))?;
 
         // Write to a temporary file first, then atomically rename into place.
         // This prevents concurrent readers (iter_sessions) from seeing an
@@ -451,7 +449,15 @@ impl SessionStore {
             process::id(),
             NEXT_TMP.fetch_add(1, Ordering::Relaxed)
         ));
-        let file = File::create(&tmp_path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&tmp_path)
             .with_context(|| format!("Failed to create session file: {}", tmp_path.display()))?;
 
         let mut writer = BufWriter::new(file);
@@ -480,11 +486,11 @@ impl SessionStore {
     }
 
     pub fn delete(&self, session: &SessionInfo) -> anyhow::Result<()> {
-        let file_path = self.file_path(session);
+        let file_path = self.file_path(session)?;
 
         match fs::remove_file(&file_path) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(anyhow::anyhow!(
                 "Failed to delete session file {}: {e}",
                 file_path.display()
@@ -953,6 +959,68 @@ mod tests {
         let link = store.dir.join("symlink_dir");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(ensure_private_dir(&link).is_err());
+    }
+
+    #[test]
+    fn save_and_delete_reject_unsafe_session_ids() {
+        let store = isolated_store();
+        for bad_id in ["", "../escape", "sub/dir", "sub\\dir", "bad\0id", ".."] {
+            let session = SessionInfo::generate(bad_id.into(), None, None, None, None);
+            assert!(
+                store.save(&session).is_err(),
+                "save must reject unsafe session_id {bad_id:?}"
+            );
+            assert!(
+                store.delete(&session).is_err(),
+                "delete must reject unsafe session_id {bad_id:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_save_enforces_private_dir_and_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = isolated_store();
+        let session = SessionInfo::generate("perm-test".into(), None, None, None, None);
+        let file_path = store.save(&session).unwrap();
+
+        let dir_mode = fs::symlink_metadata(&store.dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "session dir must be created mode 0700");
+
+        let file_mode = fs::symlink_metadata(&file_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "session file must be created mode 0600");
+
+        fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        store.save(&session).unwrap();
+        let repaired_mode = fs::symlink_metadata(&store.dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            repaired_mode, 0o700,
+            "loose dir mode must be tightened to 0700"
+        );
+
+        let target = store.dir.join("real");
+        fs::create_dir(&target).unwrap();
+        let link = store.dir.join("symlink_store");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let linked_store = SessionStore::at(&link);
+        assert!(
+            linked_store.save(&session).is_err(),
+            "symlinked session dir must be rejected"
+        );
     }
 
     #[test]

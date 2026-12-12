@@ -6,6 +6,7 @@
 pub mod events;
 
 use std::backtrace::Backtrace;
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -45,9 +46,14 @@ fn get_user_temp_dir() -> PathBuf {
 /// Returns a platform-appropriate path based on the DAPPER_LOG_PATH environment
 /// variable, or uses the system temp directory if not set.
 pub fn default_log_file_path() -> PathBuf {
-    std::env::var("DAPPER_LOG_PATH")
+    default_log_file_path_from(std::env::var_os("DAPPER_LOG_PATH"))
+}
+
+fn default_log_file_path_from(log_path_env: Option<OsString>) -> PathBuf {
+    log_path_env
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| get_user_temp_dir().join("dapper_proxy_server.log"))
+        .unwrap_or_else(|| get_user_temp_dir().join("dapper_proxy_server.log"))
 }
 
 /// Cap on a caller-supplied reason, marker included. `dapper proxy` stamps one
@@ -152,21 +158,188 @@ pub fn console_logging_layer() -> impl Layer<Registry> {
         .fmt_fields(GlogFields::default())
 }
 
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: POSIX `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn log_parent_dir(file_path: &Path) -> Option<&Path> {
+    file_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+}
+
+#[cfg(unix)]
+fn ensure_safe_log_parent_unix(parent: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let mut current = PathBuf::new();
+    for comp in parent.components() {
+        current.push(comp);
+        if matches!(comp, Component::RootDir | Component::CurDir) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if meta.uid() != 0 {
+                        anyhow::bail!(
+                            "Refusing to traverse symlinked log directory '{}'",
+                            current.display()
+                        );
+                    }
+                    continue;
+                }
+                if !meta.is_dir() {
+                    anyhow::bail!(
+                        "Log path ancestor '{}' is not a directory",
+                        current.display()
+                    );
+                }
+                if meta.uid() != current_uid() && meta.uid() != 0 {
+                    anyhow::bail!(
+                        "Refusing to use log directory '{}' not owned by the current user",
+                        current.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match std::fs::DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("Failed to create log directory '{}'", current.display())
+                        });
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&current).with_context(|| {
+                    format!("Failed to inspect log directory '{}'", current.display())
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing to use symlinked or non-directory log path '{}'",
+                        current.display()
+                    );
+                }
+                if meta.uid() != current_uid() && meta.uid() != 0 {
+                    anyhow::bail!(
+                        "Refusing to use log directory '{}' not owned by the current user",
+                        current.display()
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to inspect log directory '{}'", current.display())
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_private_log_file_unix(file_path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    if file_path == Path::new("/dev/null") {
+        let mut opts = OpenOptions::new();
+        opts.append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts
+            .open(file_path)
+            .with_context(|| format!("Failed to open '{}'", file_path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("Failed to inspect '{}'", file_path.display()))?;
+        if !meta.file_type().is_char_device() {
+            anyhow::bail!(
+                "Expected '{}' to be a character device",
+                file_path.display()
+            );
+        }
+        return Ok(file);
+    }
+
+    if let Some(parent) = log_parent_dir(file_path) {
+        ensure_safe_log_parent_unix(parent)?;
+    }
+
+    let mut opts = OpenOptions::new();
+    // `O_NOFOLLOW` atomically rejects symlinks (including raced-in symlinks with
+    // `O_CREAT`), and `O_NONBLOCK` prevents blocking if a FIFO was planted.
+    opts.append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let log_file = opts
+        .open(file_path)
+        .with_context(|| format!("Failed to open log file '{}'", file_path.display()))?;
+
+    let fd_meta = log_file
+        .metadata()
+        .with_context(|| format!("Failed to inspect log file '{}'", file_path.display()))?;
+    if !fd_meta.is_file() {
+        anyhow::bail!(
+            "Refusing to use non-regular log file '{}'",
+            file_path.display()
+        );
+    }
+    if fd_meta.uid() != current_uid() {
+        anyhow::bail!(
+            "Refusing to use log file '{}' not owned by the current user",
+            file_path.display()
+        );
+    }
+    if fd_meta.nlink() != 1 {
+        anyhow::bail!(
+            "Refusing to use hardlinked log file '{}'",
+            file_path.display()
+        );
+    }
+    if fd_meta.permissions().mode() & 0o777 != 0o600 {
+        log_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "Failed to set 0600 permissions on log file '{}'",
+                    file_path.display()
+                )
+            })?;
+    }
+
+    Ok(log_file)
+}
+
 /// Create a file logging layer for the specified file path.
 ///
 /// This function creates a tracing layer that outputs structured JSON logs to a file.
 /// The file is created if it doesn't exist and logs are appended to existing content.
 pub fn file_logging_layer(file_path: &Path) -> Result<impl Layer<Registry>> {
-    if let Some(parent) = file_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create log directory '{}'", parent.display()))?;
-    }
+    #[cfg(unix)]
+    let log_file = open_private_log_file_unix(file_path)?;
 
-    let log_file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file_path)
-        .with_context(|| format!("Failed to open log file '{}'", file_path.display()))?;
+    #[cfg(not(unix))]
+    let log_file = {
+        if let Some(parent) = log_parent_dir(file_path) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create log directory '{}'", parent.display())
+            })?;
+        }
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(file_path)
+            .with_context(|| format!("Failed to open log file '{}'", file_path.display()))?
+    };
 
     Ok(tracing_subscriber::fmt::Layer::default()
         .json()
@@ -249,6 +422,163 @@ mod tests {
             PREVIOUS_HOOK_RAN.load(Ordering::SeqCst),
             "the previous hook must still run after logging"
         );
+    }
+
+    #[test]
+    fn empty_log_path_env_falls_back_to_default() {
+        let default = default_log_file_path_from(None);
+        assert_eq!(default_log_file_path_from(Some(OsString::new())), default);
+        assert_eq!(
+            default_log_file_path_from(Some(OsString::from("/custom/dapper.log"))),
+            PathBuf::from("/custom/dapper.log")
+        );
+    }
+
+    #[test]
+    fn log_parent_dir_skips_empty_parents() {
+        assert_eq!(log_parent_dir(Path::new("bare.log")), None);
+        assert_eq!(log_parent_dir(Path::new("")), None);
+        assert_eq!(log_parent_dir(Path::new("/")), None);
+        assert_eq!(
+            log_parent_dir(Path::new("logs/dapper.log")),
+            Some(Path::new("logs"))
+        );
+        assert_eq!(
+            log_parent_dir(Path::new("/tmp/dapper/dapper.log")),
+            Some(Path::new("/tmp/dapper"))
+        );
+    }
+
+    #[test]
+    fn file_logging_layer_sets_and_tightens_private_permissions() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("dapper-tracing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _cleanup = TempDirGuard(base.clone());
+        let log_dir = base.join("logs");
+        let log_file = log_dir.join("dapper.log");
+
+        let _layer = file_logging_layer(&log_file).expect("layer creation should succeed");
+        assert!(log_file.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::symlink_metadata(&log_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "newly created log dir must be mode 0700");
+
+            let file_mode = std::fs::symlink_metadata(&log_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "log file must be created mode 0600");
+
+            // Pre-existing regular file with loose permissions must be tightened to 0600.
+            let loose_file = log_dir.join("loose.log");
+            std::fs::write(&loose_file, "prior\n").unwrap();
+            std::fs::set_permissions(&loose_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _layer =
+                file_logging_layer(&loose_file).expect("tightening owned log file should succeed");
+            let tightened_mode = std::fs::symlink_metadata(&loose_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                tightened_mode, 0o600,
+                "pre-existing log file must be tightened to mode 0600"
+            );
+
+            // Character devices such as /dev/null are not regular files and must stay usable.
+            let _null_layer =
+                file_logging_layer(Path::new("/dev/null")).expect("/dev/null should remain usable");
+
+            // Symlinked log files must be refused without touching the target's mode or contents.
+            let victim = log_dir.join("victim.txt");
+            std::fs::write(&victim, "keep-me\n").unwrap();
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let symlink_log = log_dir.join("symlink.log");
+            std::os::unix::fs::symlink(&victim, &symlink_log).unwrap();
+            assert!(
+                file_logging_layer(&symlink_log).is_err(),
+                "symlinked log file must be refused"
+            );
+            let victim_mode = std::fs::symlink_metadata(&victim)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                victim_mode, 0o644,
+                "symlink target mode must remain untouched"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me\n");
+
+            // Symlinked log directories (both direct parent and ancestor components) must be refused.
+            let link_dir = base.join("link-dir");
+            std::os::unix::fs::symlink(&log_dir, &link_dir).unwrap();
+            assert!(
+                file_logging_layer(&link_dir.join("via-link.log")).is_err(),
+                "symlinked log directory must be refused"
+            );
+            assert!(
+                file_logging_layer(&link_dir.join("nested").join("via-ancestor-link.log")).is_err(),
+                "symlinked ancestor directory must be refused before creating child dirs"
+            );
+            assert!(
+                !log_dir.join("nested").exists(),
+                "child directory must not be created through a symlinked ancestor"
+            );
+
+            // Hardlinked log files must be refused without touching the target.
+            let hardlink_log = log_dir.join("hardlink.log");
+            std::fs::hard_link(&victim, &hardlink_log).unwrap();
+            assert!(
+                file_logging_layer(&hardlink_log).is_err(),
+                "hardlinked log file must be refused"
+            );
+            let victim_mode_after_hardlink = std::fs::symlink_metadata(&victim)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                victim_mode_after_hardlink, 0o644,
+                "hardlink target mode must remain untouched"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me\n");
+
+            // FIFOs must be refused without blocking, both with no reader and with an attached reader.
+            let fifo_path = log_dir.join("planted.fifo");
+            let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                file_logging_layer(&fifo_path).is_err(),
+                "readerless FIFO log path must be refused without blocking"
+            );
+            use std::os::unix::fs::OpenOptionsExt;
+            let _fifo_reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo_path)
+                .unwrap();
+            assert!(
+                file_logging_layer(&fifo_path).is_err(),
+                "reader-attached FIFO log path must be refused by non-regular file check"
+            );
+        }
     }
 
     #[test]

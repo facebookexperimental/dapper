@@ -592,10 +592,56 @@ where
     }
 }
 
-/// The `Unknown` status carrying `e`'s text, classified with
+const MAX_STATUS_MESSAGE_BYTES: usize = 8 * 1024;
+const STATUS_TRUNCATION_SUFFIX: &str = "...";
+
+/// Byte length of `b` after gRPC HTTP/2 `grpc-message` percent-encoding, where
+/// printable ASCII bytes (`0x20..=0x7E`) except `%` pass through verbatim and
+/// every other byte expands to `%XX` (3 bytes).
+fn grpc_message_encoded_byte_len(b: u8) -> usize {
+    if (0x20..=0x7E).contains(&b) && b != b'%' {
+        1
+    } else {
+        3
+    }
+}
+
+fn grpc_message_encoded_len(s: &str) -> usize {
+    s.bytes().map(grpc_message_encoded_byte_len).sum()
+}
+
+fn cap_status_message(message: String) -> String {
+    if grpc_message_encoded_len(&message) <= MAX_STATUS_MESSAGE_BYTES {
+        return message;
+    }
+    let limit =
+        MAX_STATUS_MESSAGE_BYTES.saturating_sub(grpc_message_encoded_len(STATUS_TRUNCATION_SUFFIX));
+    let mut encoded = 0usize;
+    let mut cut = 0usize;
+    let mut buf = [0u8; 4];
+    for (idx, ch) in message.char_indices() {
+        let ch_encoded: usize = ch
+            .encode_utf8(&mut buf)
+            .bytes()
+            .map(grpc_message_encoded_byte_len)
+            .sum();
+        if encoded + ch_encoded > limit {
+            break;
+        }
+        encoded += ch_encoded;
+        cut = idx + ch.len_utf8();
+    }
+    let mut capped = String::with_capacity(cut + STATUS_TRUNCATION_SUFFIX.len());
+    capped.push_str(&message[..cut]);
+    capped.push_str(STATUS_TRUNCATION_SUFFIX);
+    capped
+}
+
+/// The `Unknown` status carrying `e`'s text (capped so long debugger errors
+/// cannot overflow HTTP/2 trailer header limits), classified with
 /// [`ERROR_KIND_KEY`] when it is of an [`ErrorKind`].
 fn error_status(e: &anyhow::Error) -> Status {
-    let message = format!("{e:#}");
+    let message = cap_status_message(format!("{e:#}"));
     let Some(kind) = ErrorKind::of(e) else {
         return Status::unknown(message);
     };
@@ -2320,6 +2366,46 @@ mod tests {
              it allows inspect, read_values",
             "the text must be the server's, as clients without the kind show it"
         );
+    }
+
+    #[test]
+    fn error_status_caps_overlong_messages_on_utf8_boundary_and_keeps_metadata() {
+        let ch = "\u{2501}";
+        let long_msg = ch.repeat(MAX_STATUS_MESSAGE_BYTES);
+        let rejected = anyhow::Error::new(DapRequestRejected {
+            command: "evaluate".to_owned(),
+            message: long_msg,
+        });
+
+        let status = error_status(&rejected);
+        let encoded_len = grpc_message_encoded_len(status.message());
+        assert!(
+            encoded_len <= MAX_STATUS_MESSAGE_BYTES,
+            "percent-encoded grpc-message length {encoded_len} exceeded cap {MAX_STATUS_MESSAGE_BYTES}"
+        );
+        assert!(status.message().ends_with(STATUS_TRUNCATION_SUFFIX));
+        assert_eq!(
+            status
+                .metadata()
+                .get(ERROR_KIND_KEY)
+                .and_then(|v| v.to_str().ok()),
+            Some("dap-request-rejected"),
+            "error kind metadata must survive message truncation"
+        );
+
+        // `%` and control bytes also expand 3x in `grpc-message`.
+        let pct_msg = "%\n".repeat(MAX_STATUS_MESSAGE_BYTES / 2);
+        let pct_status = error_status(&anyhow::anyhow!("{pct_msg}"));
+        assert!(
+            grpc_message_encoded_len(pct_status.message()) <= MAX_STATUS_MESSAGE_BYTES,
+            "percent-encoded length {} exceeded cap {}",
+            grpc_message_encoded_len(pct_status.message()),
+            MAX_STATUS_MESSAGE_BYTES
+        );
+        assert!(pct_status.message().ends_with(STATUS_TRUNCATION_SUFFIX));
+
+        let short = anyhow::anyhow!("short error");
+        assert_eq!(error_status(&short).message(), "short error");
     }
 
     #[test]

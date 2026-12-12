@@ -11,6 +11,7 @@ use std::fs::OpenOptions;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Once;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -348,36 +349,49 @@ pub fn file_logging_layer(file_path: &Path) -> Result<impl Layer<Registry>> {
         .with_writer(log_file))
 }
 
-/// Set up a panic hook that logs panics and their backtraces, then runs the
-/// previous hook, so a panic still reaches stderr when the log filter drops it.
-pub fn set_panic_hook() {
+fn format_and_log_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let backtrace = Backtrace::force_capture();
+
+    let payload = info.payload();
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "Unknown panic payload"
+    };
+
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown location".to_string());
+
+    tracing::error!(
+        "Process panicked: {} at {}\nBacktrace:\n{}",
+        message,
+        location,
+        backtrace
+    );
+}
+
+fn install_panic_hook() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let backtrace = Backtrace::force_capture();
-
-        let payload = info.payload();
-        let message = if let Some(s) = payload.downcast_ref::<&str>() {
-            *s
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            s.as_str()
-        } else {
-            "Unknown panic payload"
-        };
-
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown location".to_string());
-
-        tracing::error!(
-            "Process panicked: {} at {}\nBacktrace:\n{}",
-            message,
-            location,
-            backtrace
-        );
-
+        // Run the previous hook first so the original panic always reaches
+        // stderr even if `tracing::error!` panics inside the hook (which causes
+        // std to abort immediately via `MustAbort::PanicInHook`).
         previous_hook(info);
+        format_and_log_panic(info);
     }));
+}
+
+/// Set up a panic hook that runs the previous hook and logs panics with their
+/// backtraces, so a panic still reaches stderr when the log filter drops it or
+/// logging fails. Safe to call multiple times: the hook is installed at most
+/// once per process.
+pub fn set_panic_hook() {
+    static PANIC_HOOK_ONCE: Once = Once::new();
+    PANIC_HOOK_ONCE.call_once(install_panic_hook);
 }
 
 /// Install `layers` as the global tracing subscriber and set the panic hook.
@@ -394,33 +408,84 @@ pub fn init_logging(layers: Vec<BoxedLayer>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use super::*;
 
+    type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+
+    struct RestorePanicHook(Option<Arc<PanicHook>>);
+
+    impl Drop for RestorePanicHook {
+        fn drop(&mut self) {
+            if !std::thread::panicking()
+                && let Some(saved) = self.0.take()
+            {
+                std::panic::set_hook(Box::new(move |info| saved(info)));
+            }
+        }
+    }
+
+    struct OrderRecordingLayer {
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for OrderRecordingLayer {
+        fn on_event(
+            &self,
+            _event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.order.lock().unwrap().push("tracing");
+        }
+    }
+
     #[test]
-    fn panic_hook_runs_the_previous_hook() {
+    fn panic_hook_runs_previous_hook_first_and_is_idempotent() {
         const MARKER: &str = "dapper_tracing panic hook test";
-        static PREVIOUS_HOOK_RAN: AtomicBool = AtomicBool::new(false);
-        let original = std::panic::take_hook();
+        let test_thread = std::thread::current().id();
+        let original = Arc::new(std::panic::take_hook());
+        let restore = RestorePanicHook(Some(Arc::clone(&original)));
+        let prev_calls = Arc::new(AtomicUsize::new(0));
+        let prev_calls_hook = Arc::clone(&prev_calls);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let order_hook = Arc::clone(&order);
+
         std::panic::set_hook(Box::new(move |info| {
-            if info.payload().downcast_ref::<&str>() == Some(&MARKER) {
-                PREVIOUS_HOOK_RAN.store(true, Ordering::SeqCst);
+            if std::thread::current().id() == test_thread
+                && info.payload().downcast_ref::<&str>() == Some(&MARKER)
+            {
+                prev_calls_hook.fetch_add(1, Ordering::SeqCst);
+                order_hook.lock().unwrap().push("previous");
             } else {
                 // Tests run in parallel: another test's panic must still print.
                 original(info);
             }
         }));
         set_panic_hook();
+        set_panic_hook();
 
-        let result = std::panic::catch_unwind(|| std::panic::panic_any(MARKER));
-        drop(std::panic::take_hook());
+        let subscriber = Registry::default().with(OrderRecordingLayer {
+            order: Arc::clone(&order),
+        });
+        let result = tracing::subscriber::with_default(subscriber, || {
+            std::panic::catch_unwind(|| std::panic::panic_any(MARKER))
+        });
+        drop(restore);
 
         assert!(result.is_err());
-        assert!(
-            PREVIOUS_HOOK_RAN.load(Ordering::SeqCst),
-            "the previous hook must still run after logging"
+        assert_eq!(
+            prev_calls.load(Ordering::SeqCst),
+            1,
+            "the previous hook must run once even if set_panic_hook is called repeatedly"
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["previous", "tracing"],
+            "previous hook must run before tracing::error! and each must fire only once"
         );
     }
 

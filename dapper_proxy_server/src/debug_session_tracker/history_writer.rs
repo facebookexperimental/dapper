@@ -585,3 +585,215 @@ impl PendingHistoryFlush {
         self.writer.flush_through(self.target_seq)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flush_error_transitions_history_writer_to_failed() {
+        struct FailFlushWriter;
+        impl Write for FailFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("simulated disk full on flush"))
+            }
+        }
+
+        let fake_path = PathBuf::from("/tmp/simulated-fail-flush.log");
+        let opener_path = fake_path.clone();
+        let writer = HistoryWriter::new(
+            PathBuf::from("/tmp"),
+            "fail-flush".into(),
+            MAX_PENDING_HISTORY_BYTES,
+            Box::new(move |_dir, _id| Ok((opener_path.clone(), Box::new(FailFlushWriter)))),
+        );
+
+        assert!(writer.enqueue_line("hello\n".to_string()));
+        assert_eq!(
+            writer.flush_through(writer.current_seq()),
+            None,
+            "failed flush must not advertise a broken file path"
+        );
+        assert_eq!(writer.active_path(), None);
+
+        // Subsequent writes remain failed and do not resurrect the path.
+        assert!(!writer.enqueue_line("after fail\n".to_string()));
+        assert_eq!(writer.flush_through(writer.current_seq()), None);
+    }
+
+    #[test]
+    fn test_backpressure_drops_burst_and_recovers_after_drain() {
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let written_writer = Arc::clone(&written);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let fake_path = PathBuf::from("/tmp/simulated-backpressure.log");
+        let opener_path = fake_path.clone();
+
+        // One line (`queued-a\n` = 9 bytes) fits inside the 12-byte cap so
+        // subsequent lines trigger backpressure until the writer drains.
+        let writer = HistoryWriter::new(
+            PathBuf::from("/tmp"),
+            "backpressure".into(),
+            12,
+            Box::new(move |_dir, _id| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok((
+                    opener_path.clone(),
+                    Box::new(SharedBuf(Arc::clone(&written_writer))),
+                ))
+            }),
+        );
+
+        assert!(writer.enqueue_line("first\n".to_string()));
+        writer.ensure_thread_started();
+        entered_rx
+            .recv()
+            .expect("background writer should enter opener");
+
+        writer.enqueue_line("queued-a\n".to_string());
+        writer.enqueue_line("dropped-1\n".to_string());
+        writer.enqueue_line("dropped-2\n".to_string());
+        writer.enqueue_line("dropped-3\n".to_string());
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            writer.flush_through(writer.current_seq()),
+            Some(fake_path.clone()),
+            "transient backpressure must not disable the history file"
+        );
+
+        writer.enqueue_line("after-recovery\n".to_string());
+        assert_eq!(writer.flush_through(writer.current_seq()), Some(fake_path));
+
+        let contents = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(contents.contains("first\n"), "contents: {contents}");
+        assert!(contents.contains("queued-a\n"), "contents: {contents}");
+        assert!(
+            contents.contains("[dapper: dropped 3 output history lines due to backpressure]\n"),
+            "contents: {contents}"
+        );
+        assert!(
+            contents.contains("after-recovery\n"),
+            "contents: {contents}"
+        );
+        assert!(!contents.contains("dropped-1"), "contents: {contents}");
+        assert!(!contents.contains("dropped-2"), "contents: {contents}");
+        assert!(!contents.contains("dropped-3"), "contents: {contents}");
+    }
+
+    #[test]
+    fn test_writer_thread_panic_marks_failed_and_wakes_flush() {
+        let session_id: SessionId = "panic-wakes-flush".into();
+        let writer = HistoryWriter::new(
+            PathBuf::from("/unused"),
+            session_id,
+            MAX_PENDING_HISTORY_BYTES,
+            Box::new(|_, _| panic!("simulated opener panic")),
+        );
+
+        writer.enqueue_line("hello\n".to_string());
+        writer.ensure_thread_started();
+        assert_eq!(
+            writer.flush_through(writer.current_seq()),
+            None,
+            "a writer thread panic must mark the writer failed and wake flush_through"
+        );
+        assert_eq!(writer.active_path(), None);
+    }
+
+    #[test]
+    fn test_flush_through_times_out_and_marks_failed_on_stalled_writer() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let fake_path = PathBuf::from("/tmp/simulated-stalled-flush.log");
+        let opener_path = fake_path.clone();
+
+        let writer = HistoryWriter::new(
+            PathBuf::from("/tmp"),
+            "stalled-flush".into(),
+            MAX_PENDING_HISTORY_BYTES,
+            Box::new(move |_dir, _id| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok((opener_path.clone(), Box::new(Vec::<u8>::new())))
+            }),
+        );
+
+        writer.enqueue_line("hello\n".to_string());
+        writer.ensure_thread_started();
+        entered_rx
+            .recv()
+            .expect("background writer should enter opener");
+
+        assert_eq!(
+            writer.flush_through_with_timeout(writer.current_seq(), Duration::from_millis(20)),
+            None,
+            "stalled disk I/O must time out instead of blocking indefinitely"
+        );
+        assert_eq!(writer.active_path(), None);
+
+        // After timing out, the writer is marked failed so later calls return
+        // immediately instead of stalling another 5s on every response.
+        let started = Instant::now();
+        assert!(!writer.enqueue_line("after-timeout\n".to_string()));
+        assert_eq!(writer.flush_through(writer.current_seq()), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "subsequent flushes after timeout must return immediately"
+        );
+
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn test_concurrent_flushes_all_wake_without_lost_notification() {
+        let fake_path = PathBuf::from("/tmp/simulated-concurrent-flush.log");
+        let opener_path = fake_path.clone();
+        let writer = HistoryWriter::new(
+            PathBuf::from("/tmp"),
+            "concurrent-flush".into(),
+            MAX_PENDING_HISTORY_BYTES,
+            Box::new(move |_dir, _id| Ok((opener_path.clone(), Box::new(Vec::<u8>::new())))),
+        );
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let writer = Arc::clone(&writer);
+                let expected = fake_path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        writer.enqueue_line(format!("thread-{i}-line-{j}\n"));
+                        let seq = writer.current_seq();
+                        assert_eq!(
+                            writer.flush_through_with_timeout(seq, Duration::from_secs(2)),
+                            Some(expected.clone()),
+                            "concurrent flush waiter must never suffer a lost wakeup"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+}

@@ -3097,3 +3097,64 @@ fn tool_routes_and_debug_tool_variants_match() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn debug_read_memory_command_bounds_oversized_hex_dumps() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let raw = vec![0x41u8; 32 * 1024];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let fake = FakeSession::start(FakeControlPlane {
+        dap_result: Some(RawDapResult {
+            body: ResponseBody::ReadMemory(Some(ReadMemoryResponseBody {
+                address: "0x1000".to_owned(),
+                data: Some(encoded),
+                unreadable_bytes: None,
+                extra: Default::default(),
+            })),
+            event: None,
+            extra: Default::default(),
+        }),
+        ..Default::default()
+    })
+    .await;
+
+    let captured = CapturedEvents::default();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let result = call_tool_e2e_with(
+        fake.handler(),
+        "debug_read_memory_command",
+        json!({"memory_reference": "0x1000", "count": 32768}),
+    )
+    .await
+    .expect("read_memory MCP call should succeed");
+    drop(guard);
+
+    let text = text_of(&result);
+    assert_eq!(result.is_error, Some(false));
+    assert!(
+        text.contains("Response truncated:"),
+        "oversized memory dump must be truncated; got len {}",
+        text.len()
+    );
+    if let Some((_, path)) = text.rsplit_once("Full response saved to: ")
+        && let Some(path) = path.strip_suffix(']')
+    {
+        let full = tokio::fs::read_to_string(path)
+            .await
+            .expect("spill file must be readable");
+        let _ = tokio::fs::remove_file(path).await;
+        assert!(full.contains("Memory at 0x1000 (32768 bytes):"));
+    } else {
+        panic!("oversized memory dump should spill to a temp file");
+    }
+
+    let events = captured.events();
+    let event = find_event(&events, "tool_call");
+    assert_eq!(
+        event_field(event, "truncated"),
+        Some("true"),
+        "truncated read_memory response must flag truncated=true; got {event}"
+    );
+}

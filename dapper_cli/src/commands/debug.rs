@@ -455,7 +455,16 @@ impl Debug {
                 let output = match config.output_format {
                     OutputFormat::Json => result.render_json(),
                     OutputFormat::Plaintext => {
-                        RenderedResponse::from_text(result.to_string()).spill_to_temp_and_render()
+                        match RenderedResponse::from_text(result.to_string()) {
+                            RenderedResponse::Complete(text) => text,
+                            rendered @ RenderedResponse::Truncated { .. } => {
+                                tokio::task::spawn_blocking(move || {
+                                    rendered.spill_to_temp_and_render()
+                                })
+                                .await
+                                .context("response spill task failed")?
+                            }
+                        }
                     }
                 };
                 try_println(format_args!("{}", output))?;

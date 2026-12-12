@@ -477,14 +477,26 @@ impl McpHandler {
     /// Bound an already-rendered DAP payload, spilling oversized text to a
     /// temp file off the async runtime.
     async fn bounded_dap_text(text: String) -> String {
-        let rendered = RenderedResponse::from_text(text);
-        flag_tool_call(
-            ToolCallFlag::Truncated,
-            matches!(rendered, RenderedResponse::Truncated { .. }),
-        );
-        tokio::task::spawn_blocking(move || rendered.spill_to_temp_and_render())
-            .await
-            .expect("response spill task should not panic")
+        match RenderedResponse::from_text(text) {
+            RenderedResponse::Complete(text) => text,
+            rendered @ RenderedResponse::Truncated { .. } => {
+                flag_tool_call(ToolCallFlag::Truncated, true);
+                let total_bytes = match &rendered {
+                    RenderedResponse::Truncated { full, .. } => full.len(),
+                    RenderedResponse::Complete(s) => s.len(),
+                };
+                match tokio::task::spawn_blocking(move || rendered.spill_to_temp_and_render()).await
+                {
+                    Ok(rendered) => rendered,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "response spill blocking task failed");
+                        format!(
+                            "[Response truncated: {total_bytes} bytes total; spill task failed]"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /// Pretty-print a thread snapshot and bound it. Split out of the tool body
@@ -831,10 +843,16 @@ Example:
         &self,
         _request: Parameters<Reasoned>,
     ) -> Result<CallToolResult, ErrorData> {
-        let sessions: Vec<SessionInfo> = self
-            .sessions
-            .iter_active_sessions(self.scope_id.clone())
-            .collect();
+        let store = self.sessions.clone();
+        let scope_id = self.scope_id.clone();
+        let sessions: Vec<SessionInfo> = match tokio::task::spawn_blocking(move || {
+            store.iter_active_sessions(scope_id).collect()
+        })
+        .await
+        {
+            Ok(sessions) => sessions,
+            Err(e) => return Ok(self.err(format!("Error listing sessions: {e}"))),
+        };
         let result = ControlPlaneResult {
             result: SessionsResult {
                 sessions,
@@ -853,8 +871,11 @@ Example:
         request: Parameters<SessionTargeted<EmptyParams>>,
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted { session_id, .. }) = request;
-        Ok(match self.resolve_session(session_id.as_ref()) {
-            Ok(session) => {
+        let handler = self.clone();
+        let resolved =
+            tokio::task::spawn_blocking(move || handler.resolve_session(session_id.as_ref())).await;
+        Ok(match resolved {
+            Ok(Ok(session)) => {
                 record_proxy_session_id(&session.session_id);
                 let output = serde_json::json!({
                     "debugger_args": session.debugger_args,
@@ -862,7 +883,8 @@ Example:
                 });
                 ok_text(format!("{:#}", output))
             }
-            Err(e) => self.err(format!("Error resolving session: {:#}", e)),
+            Ok(Err(e)) => self.err(format!("Error resolving session: {:#}", e)),
+            Err(e) => self.err(format!("Error resolving session: {e}")),
         })
     }
 
@@ -1032,7 +1054,7 @@ Response is JSON from the debug adapter."#
             {
                 Ok(result) => match &result.body {
                     ResponseBody::ReadMemory(Some(body)) => match format_memory_read(body) {
-                        Ok(text) => ok_text(text),
+                        Ok(text) => ok_text(Self::bounded_dap_text(text).await),
                         Err(e) => self.err(format!("Error decoding memory response: {}", e)),
                     },
                     ResponseBody::ReadMemory(None) => {

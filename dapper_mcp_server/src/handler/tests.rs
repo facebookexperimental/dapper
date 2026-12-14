@@ -476,9 +476,8 @@ fn startup_session_id_fails_instead_of_retargeting_a_reused_port() {
 
 #[cfg(unix)]
 #[test]
-fn resolve_session_scans_the_store_without_holding_the_last_session_lock() {
+fn resolve_session_skips_fifos_and_updates_last_session_without_deadlock() {
     use std::fs;
-    use std::fs::OpenOptions;
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
@@ -492,19 +491,30 @@ fn resolve_session_scans_the_store_without_holding_the_last_session_lock() {
     }
 
     let dir = isolated_store_dir();
-    fs::create_dir_all(&dir).expect("create the store directory");
+    dapper_session::ensure_private_dir(&dir).expect("create the private store directory");
     let _remove_dir = RemoveDirOnDrop(dir.clone());
-    // Opening a FIFO blocks until both ends are open, so the scan stays
-    // parked inside `resolve_session` until the write end below is dropped.
-    let fifo = dir.join("blocking.json");
+    // A FIFO matching the session filename pattern must be skipped (regular
+    // files only), so scanning the store never blocks on non-regular entries.
+    let fifo = dir.join("dapper_proxy_0_1_blocking.json");
     let mkfifo = Command::new("mkfifo")
         .arg(&fifo)
         .status()
         .expect("run mkfifo");
     assert!(mkfifo.success(), "mkfifo failed: {mkfifo}");
 
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind live port");
+    let live = SessionInfo::generate(
+        "replacement".into(),
+        Port::try_new(listener.local_addr().unwrap().port()),
+        None,
+        None,
+        None,
+    );
+    let store = SessionStore::at(&dir);
+    store.save(&live).expect("save replacement session");
+
     let handler = full_toolset_handler_with(McpServerEnv {
-        sessions: SessionStore::at(&dir),
+        sessions: store,
         ..isolated_env()
     });
     handler.set_last_session_id(&SessionId::from("remembered"));
@@ -516,28 +526,15 @@ fn resolve_session_scans_the_store_without_holding_the_last_session_lock() {
         }
     });
 
-    let (opened_tx, opened) = mpsc::channel();
-    thread::spawn({
-        let fifo = fifo.clone();
-        move || {
-            let _ = opened_tx.send(OpenOptions::new().write(true).open(fifo));
-        }
-    });
-    let writer = opened
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the store scan never opened blocking.json")
-        .expect("open the FIFO the scan is reading");
-    let lock_was_free = handler.last_session_id.try_lock().is_ok();
-    drop(writer);
-
-    let scanned = scanned
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the store scan did not return after the FIFO was closed");
-
-    assert!(scanned.is_err(), "the store holds no session");
-    assert!(
-        lock_was_free,
-        "the store scan must not hold the last_session_id lock"
+    let resolved = scanned
+        .recv_timeout(Duration::from_secs(5))
+        .expect("resolve_session must not block on FIFOs or deadlock on last_session_id")
+        .expect("stale remembered session should fall back to live replacement");
+    assert_eq!(resolved.session_id, SessionId::from("replacement"));
+    assert_eq!(
+        *handler.last_session(),
+        Some(SessionId::from("replacement")),
+        "fallback resolution must update last_session_id"
     );
 }
 

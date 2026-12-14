@@ -4,12 +4,14 @@
 // LICENSE file in the root directory of this source tree.
 
 use std::env;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::fs::{self};
 use std::io::BufWriter;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::io::Write;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -210,6 +212,11 @@ fn tasklist_csv_contains_pid(stdout: &str, pid: u32) -> bool {
         };
         pid_field == target
     })
+}
+
+fn is_session_file_name(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.starts_with("dapper_proxy_") && s.ends_with(".json"))
 }
 
 /// Resolve a `(host, port)` pair to a `SocketAddr` via the standard
@@ -498,46 +505,165 @@ impl SessionStore {
         }
     }
 
-    /// Iterate all parseable session files. Unparsable files are deleted as
-    /// they are encountered (they are debris from crashed sessions).
-    fn iter_sessions(&self) -> impl Iterator<Item = SessionInfo> + use<> {
-        let mut paths: Vec<PathBuf> = fs::read_dir(&self.dir)
-            .map(|entries| {
-                entries
-                    .filter_map(|entry| {
-                        let entry = entry.ok()?;
-                        let path = entry.path();
-                        if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                            Some(path)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|e| {
+    #[cfg(unix)]
+    fn is_trusted_store_dir(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let meta = match fs::symlink_metadata(&self.dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                tracing::debug!(
+                    "Sessions directory {} does not exist yet; returning empty sessions iterator.",
+                    self.dir.display()
+                );
+                return false;
+            }
+            Err(e) => {
                 tracing::warn!(
-                    "Failed to read sessions directory {}: {}. Returning empty sessions iterator.",
+                    "Failed to inspect sessions directory {}: {}. Returning empty sessions iterator.",
                     self.dir.display(),
                     e
                 );
-                Vec::new()
-            });
+                return false;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            tracing::warn!(
+                "Refusing to read sessions from non-directory or symlink path {}",
+                self.dir.display()
+            );
+            return false;
+        }
+        if meta.uid() != current_uid() {
+            tracing::warn!(
+                "Refusing to read sessions from directory {} not owned by the current user",
+                self.dir.display()
+            );
+            return false;
+        }
+        if meta.permissions().mode() & 0o022 != 0 {
+            tracing::warn!(
+                "Refusing to read sessions from group/world-writable directory {}",
+                self.dir.display()
+            );
+            return false;
+        }
+        true
+    }
+
+    fn read_trusted_session_file(path: &Path) -> Option<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::PermissionsExt;
+
+            // `O_NOFOLLOW` prevents following a raced-in symlink and
+            // `O_NONBLOCK` prevents blocking if a FIFO was swapped in.
+            let mut opts = OpenOptions::new();
+            opts.read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let mut file = match opts.open(path) {
+                Ok(file) => file,
+                Err(e) => {
+                    tracing::warn!("Failed to open session file {}: {}", path.display(), e);
+                    return None;
+                }
+            };
+            let fstat = match file.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    tracing::warn!("Failed to stat open session file {}: {}", path.display(), e);
+                    return None;
+                }
+            };
+            if !fstat.is_file() {
+                tracing::warn!("Skipping non-regular session file {}", path.display());
+                return None;
+            }
+            if fstat.uid() != current_uid() || (fstat.permissions().mode() & 0o022) != 0 {
+                tracing::warn!(
+                    "Skipping session file {} with untrusted owner or write permissions",
+                    path.display()
+                );
+                return None;
+            }
+            let mut contents = Vec::new();
+            match file.read_to_end(&mut contents) {
+                Ok(_) => Some(contents),
+                Err(e) => {
+                    tracing::warn!("Failed to read session file {}: {}", path.display(), e);
+                    None
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::read(path) {
+                Ok(contents) => Some(contents),
+                Err(e) => {
+                    tracing::warn!("Failed to read session file {}: {}", path.display(), e);
+                    None
+                }
+            }
+        }
+    }
+
+    /// Iterate all parseable `dapper_proxy_*.json` regular files together with
+    /// their on-disk paths. Corrupt (non-JSON) session files are deleted as
+    /// debris from crashed sessions; valid JSON files that fail `SessionInfo`
+    /// deserialization are skipped so a newer binary's live session is kept.
+    fn iter_sessions_with_paths(&self) -> impl Iterator<Item = (PathBuf, SessionInfo)> + use<> {
+        #[cfg(unix)]
+        let trusted_dir = self.is_trusted_store_dir();
+        #[cfg(not(unix))]
+        let trusted_dir = true;
+
+        let mut paths: Vec<PathBuf> = if !trusted_dir {
+            Vec::new()
+        } else {
+            fs::read_dir(&self.dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| {
+                            let entry = entry.ok()?;
+                            if !is_session_file_name(&entry.file_name()) {
+                                return None;
+                            }
+                            if !entry.file_type().ok()?.is_file() {
+                                return None;
+                            }
+                            Some(entry.path())
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "Failed to read sessions directory {}: {}. Returning empty sessions iterator.",
+                        self.dir.display(),
+                        e
+                    );
+                    Vec::new()
+                })
+        };
 
         paths.sort();
 
         paths.into_iter().filter_map(|path| {
-            let contents = match fs::read(&path) {
-                Ok(contents) => contents,
-                Err(e) => {
-                    tracing::warn!("Failed to read session file {}: {}", path.display(), e);
-                    return None;
-                }
-            };
+            let contents = Self::read_trusted_session_file(&path)?;
 
             match serde_json::from_slice(&contents) {
-                Ok(session_info) => Some(session_info),
+                Ok(session_info) => Some((path, session_info)),
                 Err(e) => {
+                    if serde_json::from_slice::<serde_json::Value>(&contents).is_ok() {
+                        tracing::warn!(
+                            "Skipping session file {} with incompatible schema: {}",
+                            path.display(),
+                            e
+                        );
+                        return None;
+                    }
                     tracing::warn!("Failed to parse session file {}: {}", path.display(), e);
                     match fs::remove_file(&path) {
                         Ok(()) => {
@@ -553,6 +679,11 @@ impl SessionStore {
         })
     }
 
+    #[cfg(test)]
+    fn iter_sessions(&self) -> impl Iterator<Item = SessionInfo> + use<> {
+        self.iter_sessions_with_paths().map(|(_, session)| session)
+    }
+
     /// Iterate the active sessions (optionally filtered by scope). Stale
     /// session files — ones whose process or control port is gone — are
     /// deleted as they are encountered.
@@ -560,26 +691,28 @@ impl SessionStore {
         &self,
         scope_id: Option<ScopeId>,
     ) -> impl Iterator<Item = SessionInfo> + use<> {
-        let store = self.clone();
-        self.iter_sessions().filter_map(move |session| {
-            if let Some(ref filter_scope) = scope_id
-                && session.scope_id.as_ref() != Some(filter_scope)
-            {
-                return None;
-            }
-
-            if !session.is_active() {
-                if let Err(e) = store.delete(&session) {
-                    tracing::warn!(
-                        "Failed to delete stale session file for pid {}: {}",
-                        session.pid,
-                        e
-                    );
+        self.iter_sessions_with_paths()
+            .filter_map(move |(path, session)| {
+                if let Some(ref filter_scope) = scope_id
+                    && session.scope_id.as_ref() != Some(filter_scope)
+                {
+                    return None;
                 }
-                return None;
-            }
-            Some(session)
-        })
+
+                if !session.is_active() {
+                    if let Err(e) = fs::remove_file(&path)
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            "Failed to delete stale session file {}: {}",
+                            path.display(),
+                            e
+                        );
+                    }
+                    return None;
+                }
+                Some(session)
+            })
     }
 
     pub fn find_active_session_with_id(
@@ -587,7 +720,7 @@ impl SessionStore {
         scope_id: Option<ScopeId>,
         session_id: &SessionId,
     ) -> Option<SessionInfo> {
-        self.iter_sessions().find_map(|session| {
+        self.iter_sessions_with_paths().find_map(|(path, session)| {
             if let Some(ref filter_scope) = scope_id
                 && session.scope_id.as_ref() != Some(filter_scope)
             {
@@ -597,10 +730,12 @@ impl SessionStore {
                 return None;
             }
             if !session.is_active() {
-                if let Err(e) = self.delete(&session) {
+                if let Err(e) = fs::remove_file(&path)
+                    && e.kind() != ErrorKind::NotFound
+                {
                     tracing::warn!(
-                        "Failed to delete stale session file for pid {}: {}",
-                        session.pid,
+                        "Failed to delete stale session file {}: {}",
+                        path.display(),
                         e
                     );
                 }
@@ -878,29 +1013,51 @@ mod tests {
         store.delete(&session2).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    fn write_private_file(path: &Path, contents: impl AsRef<[u8]>) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path).unwrap();
+        file.write_all(contents.as_ref()).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn iter_sessions_keeps_a_session_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if current_uid() == 0 {
+            return;
+        }
         let store = isolated_store();
-        fs::create_dir_all(&store.dir).unwrap();
-        // Opening /proc/self/mem succeeds, but reading it at offset 0 fails with EIO.
-        let path = store.dir.join("unreadable.json");
-        std::os::unix::fs::symlink("/proc/self/mem", &path).unwrap();
+        ensure_private_dir(&store.dir).unwrap();
+        let path = store.dir.join("dapper_proxy_0_1_unreadable.json");
+        write_private_file(&path, "not json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::File::open(&path).is_err(),
+            "chmod 000 regular file must fail to open for reading"
+        );
 
         assert_eq!(store.iter_sessions().count(), 0);
         assert!(
-            path.symlink_metadata().is_ok(),
+            path.exists(),
             "a read failure must not delete the session file"
         );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::remove_dir_all(&store.dir).unwrap();
     }
 
     #[test]
     fn iter_sessions_deletes_an_unparsable_session_file() {
         let store = isolated_store();
-        fs::create_dir_all(&store.dir).unwrap();
-        let path = store.dir.join("x.json");
-        fs::write(&path, "not json").unwrap();
+        ensure_private_dir(&store.dir).unwrap();
+        let path = store.dir.join("dapper_proxy_0_1_corrupt.json");
+        write_private_file(&path, "not json");
 
         assert_eq!(store.iter_sessions().count(), 0);
         assert!(
@@ -962,6 +1119,42 @@ mod tests {
     }
 
     #[test]
+    fn iter_sessions_ignores_unrelated_json_and_preserves_incompatible_schema() {
+        let store = isolated_store();
+        ensure_private_dir(&store.dir).unwrap();
+
+        let unrelated = store.dir.join("other.json");
+        write_private_file(&unrelated, "not json");
+
+        let future = store.dir.join("dapper_proxy_0_1_future.json");
+        write_private_file(&future, r#"{"schema_version": 99, "unknown": true}"#);
+
+        #[cfg(unix)]
+        let link = {
+            let target = store.dir.join("target.json");
+            write_private_file(&target, "not json");
+            let link = store.dir.join("dapper_proxy_0_1_link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            link
+        };
+
+        assert_eq!(store.iter_sessions().count(), 0);
+        assert!(
+            unrelated.exists(),
+            "unrelated json files must not be deleted"
+        );
+        assert!(
+            future.exists(),
+            "valid json with an incompatible schema must not be deleted"
+        );
+        #[cfg(unix)]
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "symlinked session entries must be ignored, not deleted"
+        );
+    }
+
+    #[test]
     fn save_and_delete_reject_unsafe_session_ids() {
         let store = isolated_store();
         for bad_id in ["", "../escape", "sub/dir", "sub\\dir", "bad\0id", ".."] {
@@ -975,6 +1168,22 @@ mod tests {
                 "delete must reject unsafe session_id {bad_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn iter_active_sessions_deletes_actual_file_path_not_reconstructed() {
+        let store = isolated_store();
+        ensure_private_dir(&store.dir).unwrap();
+
+        let crafted = SessionInfo::generate("../victim".into(), None, None, None, None);
+        let on_disk = store.dir.join("dapper_proxy_0_1_crafted.json");
+        write_private_file(&on_disk, serde_json::to_vec(&crafted).unwrap());
+
+        assert_eq!(store.iter_active_sessions(None).count(), 0);
+        assert!(
+            !on_disk.exists(),
+            "stale crafted file should be removed by its on-disk path"
+        );
     }
 
     #[cfg(unix)]
@@ -1141,9 +1350,9 @@ mod tests {
     #[test]
     fn iter_sessions_ignores_a_temp_file_being_written() {
         let store = isolated_store();
-        fs::create_dir_all(&store.dir).unwrap();
+        ensure_private_dir(&store.dir).unwrap();
         let path = store.dir.join("x.json.tmp.1.0");
-        fs::write(&path, r#"{"session_id":"#).unwrap();
+        write_private_file(&path, r#"{"session_id":"#);
 
         assert_eq!(store.iter_sessions().count(), 0);
         assert!(
@@ -1287,5 +1496,50 @@ mod tests {
 
         let v6 = resolve_socket_addr("::1", 8080).unwrap();
         assert_eq!(v6, "[::1]:8080".parse().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iter_sessions_rejects_writable_dir_symlink_dir_and_writable_session_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = isolated_store();
+        let store_dir = store.dir.clone();
+
+        let good = SessionInfo::generate("good-session".into(), None, None, None, None);
+        let good_path = store.save(&good).unwrap();
+        let bad = SessionInfo::generate("writable-session".into(), None, None, None, None);
+        let bad_path = store.save(&bad).unwrap();
+
+        // A group/world-writable session file must be skipped while private ones are read.
+        fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o666)).unwrap();
+        let ids: Vec<SessionId> = store.iter_sessions().map(|s| s.session_id).collect();
+        assert_eq!(ids, vec![good.session_id.clone()]);
+        assert!(
+            bad_path.exists(),
+            "untrusted session file must be skipped rather than deleted"
+        );
+
+        // Restore file permissions, then make the store directory world-writable: all reads refused.
+        fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            store.iter_sessions().count(),
+            0,
+            "world-writable sessions directory must not be trusted"
+        );
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(good_path.exists());
+
+        // A symlinked sessions directory must also be refused.
+        let link_dir = store_dir.with_extension("link");
+        let _ = fs::remove_file(&link_dir);
+        std::os::unix::fs::symlink(&store_dir, &link_dir).unwrap();
+        let link_count = SessionStore::at(&link_dir).iter_sessions().count();
+        let _ = fs::remove_file(&link_dir);
+        assert_eq!(
+            link_count, 0,
+            "symlinked sessions directory must not be trusted"
+        );
     }
 }

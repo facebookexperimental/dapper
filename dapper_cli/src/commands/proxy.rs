@@ -384,7 +384,11 @@ impl Proxy {
             (DuplexChannel::from_stdio(), None)
         };
 
-        let proxy_server_handle = tokio::spawn(proxy_server.run(dap_client));
+        let proxy_server_handle = if is_headless {
+            tokio::spawn(proxy_server.run_headless(dap_client))
+        } else {
+            tokio::spawn(proxy_server.run(dap_client))
+        };
         let proxy_server_abort = proxy_server_handle.abort_handle();
 
         let cleanup_client = control_client.clone();

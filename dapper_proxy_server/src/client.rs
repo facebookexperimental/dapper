@@ -79,9 +79,16 @@ impl EventChannel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    WhileWaiting,
+    TimeoutCleanup,
+}
+
 pub struct ProxyRequest {
     pub(crate) client_id: ClientId,
     pub(crate) request: dap::Request,
+    pub(crate) dispatch: Dispatch,
     pub(crate) result: oneshot::Sender<PendingReply>,
 }
 
@@ -118,8 +125,8 @@ pub enum TimeoutCancel {
         to_string = "The adapter can't cancel requests, so it may still be working on it and later requests can wait until it finishes."
     )]
     Unsupported,
-    /// No cancel was sent for another reason: the request was itself a
-    /// `cancel`, never reached the adapter, or the cancel failed to send.
+    /// No confirmed send: the request was itself a `cancel`, never reached
+    /// the adapter, or the cancel handoff failed or is still queued.
     #[strum(
         to_string = "The adapter may still be working on it and later requests can wait until it finishes."
     )]
@@ -185,11 +192,20 @@ impl ProxyClient {
 
 impl ProxyClient {
     pub async fn send_message(&self, request: dap::Request) -> anyhow::Result<PendingReply> {
+        self.send(request, Dispatch::WhileWaiting).await
+    }
+
+    async fn send(
+        &self,
+        request: dap::Request,
+        dispatch: Dispatch,
+    ) -> anyhow::Result<PendingReply> {
         let (result, result_receiver) = oneshot::channel();
         self.to_server
             .send(ProxyRequest {
                 client_id: self.id.clone(),
                 request,
+                dispatch,
                 result,
             })
             .context("Failed to send message from client to the server")?;
@@ -295,12 +311,10 @@ impl ProxyClient {
             request_id: Some(seq.as_i64()),
             ..Default::default()
         })));
-        match self
-            .send_message_with_timeout(cancel, CANCEL_SEND_TIMEOUT)
-            .await
-        {
-            Ok(_) => TimeoutCancel::Sent,
-            Err(error) => {
+        let handoff = self.send(cancel, Dispatch::TimeoutCleanup);
+        match tokio::time::timeout(CANCEL_SEND_TIMEOUT, handoff).await {
+            Ok(Ok(_)) => TimeoutCancel::Sent,
+            Ok(Err(error)) => {
                 tracing::warn!(
                     ?error,
                     seq = seq.as_i64(),
@@ -308,6 +322,7 @@ impl ProxyClient {
                 );
                 TimeoutCancel::NotSent
             }
+            Err(_) => TimeoutCancel::NotSent,
         }
     }
 

@@ -30,6 +30,7 @@ use tokio::task::JoinSet;
 
 use crate::backend::Backend;
 use crate::client::ClientId;
+use crate::client::Dispatch;
 use crate::client::EventChannel;
 use crate::client::PendingReply;
 use crate::client::ProxyClient;
@@ -45,7 +46,11 @@ use crate::transport::WriteChannel;
 /// after closing its stdin before killing it.
 const ADAPTER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-type DAPClient = DuplexChannel;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainClient {
+    External,
+    Headless,
+}
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub struct ClientSeq(Seq);
@@ -157,7 +162,8 @@ impl PendingReplies {
     /// Call before the request is written, so its reply can't arrive first.
     fn register(
         &self,
-        seq: BackendSeq,
+        tracker: &DebugSessionTracker,
+        request: &dap::Request,
     ) -> (
         oneshot::Receiver<dap::Response>,
         oneshot::Receiver<dap::Event>,
@@ -169,14 +175,40 @@ impl PendingReplies {
         // waiter for every request.
         inner.responses.retain(|_, waiter| !waiter.is_closed());
         inner.stops.retain(|waiter| !waiter.is_closed());
-        inner.responses.insert(seq, response_tx);
+        tracker.track_execution_request_to_backend(request);
+        inner.responses.insert(BackendSeq(request.seq), response_tx);
         inner.stops.push(stop_tx);
         (response, stop)
     }
 
-    fn route(&self, message: &Message) {
+    fn track_event(
+        &self,
+        tracker: &DebugSessionTracker,
+        event: &dap::Event,
+        source: MessageSource,
+    ) -> Vec<oneshot::Sender<dap::Event>> {
+        // Match registration and stop tracking under the same lock: a request
+        // dispatched after this stop must not receive it. Wake callers outside.
+        let mut stops = matches!(
+            event.event,
+            EventKind::Stopped(_) | EventKind::Exited(_) | EventKind::Terminated(_)
+        )
+        .then(|| self.locked());
+        if source == MessageSource::Backend {
+            tracker.track_execution_event_from_backend(event);
+        }
+        stops
+            .as_mut()
+            .map(|inner| std::mem::take(&mut inner.stops))
+            .unwrap_or_default()
+    }
+
+    fn route(&self, message: &Message, tracker: &DebugSessionTracker, source: MessageSource) {
         match message {
             Message::Response(response) => {
+                if source == MessageSource::Backend {
+                    tracker.track_execution_response_from_backend(response);
+                }
                 let waiter = self
                     .locked()
                     .responses
@@ -185,14 +217,8 @@ impl PendingReplies {
                     let _ = waiter.send(response.clone());
                 }
             }
-            Message::Event(event)
-                if matches!(
-                    event.event,
-                    EventKind::Stopped(_) | EventKind::Exited(_) | EventKind::Terminated(_)
-                ) =>
-            {
-                let waiters = std::mem::take(&mut self.locked().stops);
-                for waiter in waiters {
+            Message::Event(event) => {
+                for waiter in self.track_event(tracker, event, source) {
                     let _ = waiter.send(event.clone());
                 }
             }
@@ -335,7 +361,22 @@ impl ProxyServer {
         )
     }
 
-    pub async fn run(self, main_client: DAPClient) -> anyhow::Result<()> {
+    pub async fn run(self, main_client: DuplexChannel) -> anyhow::Result<()> {
+        self.run_with_client(main_client, MainClient::External)
+            .await
+    }
+
+    /// Run with a `SessionInitializer`, whose final disconnect is only a fallback.
+    pub async fn run_headless(self, main_client: DuplexChannel) -> anyhow::Result<()> {
+        self.run_with_client(main_client, MainClient::Headless)
+            .await
+    }
+
+    async fn run_with_client(
+        self,
+        main_client: DuplexChannel,
+        kind: MainClient,
+    ) -> anyhow::Result<()> {
         let (main_client_read, main_client_write) = main_client.into_channels();
 
         let remapper = MessageRemapper::new();
@@ -356,6 +397,7 @@ impl ProxyServer {
         // and causing visible latency on every F10/F11 step.
         let client_to_backend_task = Self::main_client_to_backend(
             main_client_read,
+            kind,
             shared_backend_write.clone(),
             remapper.clone(),
             self.debug_session_tracker.clone(),
@@ -426,9 +468,16 @@ impl ProxyServer {
         while let Some(ProxyRequest {
             client_id,
             mut request,
+            dispatch,
             result,
         }) = to_backend_rx.recv().await
         {
+            // A timeout cancel still targets an in-flight request even when
+            // the bounded wait for the proxy to send it has expired.
+            let mut writer = backend_write.lock().await;
+            if dispatch == Dispatch::WhileWaiting && result.is_closed() {
+                continue;
+            }
             tracing::debug!("Forwarding message to backend from client {client_id:?}: {request:?}");
 
             let seq = Seq(backend_seq.fetch_add(1, SeqCst));
@@ -442,19 +491,21 @@ impl ProxyServer {
             // from any external source (e.g. an MCP tool input piping a
             // user-specified seq) through this path without translation. See
             // the doc on `translate_cancel` for the matching invariant.
-            let (response, stop) = pending_replies.register(BackendSeq(seq));
-            debug_session_tracker.track_execution_request_to_backend(&request);
+            let (response, stop) = pending_replies.register(&debug_session_tracker, &request);
             let msg: Message = request.into();
             debug_session_tracker.track_message_from_client(&msg, ClientType::Secondary);
             tracing::trace!(target: "dap", source = %MessageSource::ControlPlane, message = ?msg);
-            backend_write.lock().await.send(msg).await?;
+            writer.send(msg).await?;
+            drop(writer);
 
             let reply = PendingReply {
                 seq,
                 response,
                 stop,
             };
-            if let Err(r) = result.send(reply) {
+            if let Err(r) = result.send(reply)
+                && dispatch == Dispatch::WhileWaiting
+            {
                 tracing::error!("Client disconnected before receiving result: {r:?}");
             }
         }
@@ -511,9 +562,7 @@ impl ProxyServer {
 
             tracing::trace!(target: "dap", source = %source, message = ?message);
 
-            Self::track_then_publish_message(&debug_session_tracker, &message, source, || {
-                pending_replies.route(&message);
-            });
+            pending_replies.route(&message, &debug_session_tracker, source);
 
             // Assign sequence numbers for main client display
             let next_seq = Seq(event_seq_counter);
@@ -557,34 +606,13 @@ impl ProxyServer {
         Ok(())
     }
 
-    fn track_then_publish_message(
-        debug_session_tracker: &DebugSessionTracker,
-        message: &Message,
-        source: MessageSource,
-        publish: impl FnOnce(),
-    ) {
-        // Only adapter-originated messages update the session model. Publishing
-        // stays unconditional so injected events still reach clients.
-        if source == MessageSource::Backend {
-            match message {
-                Message::Response(response) => {
-                    debug_session_tracker.track_execution_response_from_backend(response);
-                }
-                Message::Event(event) => {
-                    debug_session_tracker.track_execution_event_from_backend(event);
-                }
-                _ => {}
-            }
-        }
-        publish();
-    }
-
     /// Reads messages from the main VS Code client and writes them directly
     /// to the backend debug adapter. Unlike secondary clients, it needs no
     /// [`PendingReply`]: its responses are routed back through the seq
     /// remapper.
     async fn main_client_to_backend(
         mut main_client: ReadChannel,
+        kind: MainClient,
         backend_write: SharedBackendWriter,
         remapper: MessageRemapper,
         debug_session_tracker: DebugSessionTracker,
@@ -599,6 +627,14 @@ impl ProxyServer {
 
             match message {
                 Message::Request(mut request) => {
+                    let mut writer = backend_write.lock().await;
+                    // A control-plane disconnect may have won the writer since
+                    // the initializer checked. It already waits for that reply.
+                    if kind == MainClient::Headless
+                        && debug_session_tracker.is_redundant_disconnect(&request)
+                    {
+                        continue;
+                    }
                     let seq = Seq(backend_seq.fetch_add(1, SeqCst));
                     request.seq = seq;
 
@@ -613,7 +649,6 @@ impl ProxyServer {
                     let mut msg: Message = request.into();
                     session_stamp::stamp(&mut msg, session_stamp.as_ref());
                     tracing::trace!(target: "dap", source = %MessageSource::MainClient, message = ?msg);
-                    let mut writer = backend_write.lock().await;
                     writer.send(msg).await?;
                 }
                 Message::Response(response) => {
@@ -676,6 +711,8 @@ async fn recv_owned(
 mod tests {
     use std::cell::RefCell;
     use std::sync::Once;
+    use std::task::Context;
+    use std::task::Waker;
     use std::time::Duration;
 
     use dapper_dap_protocol::capabilities::Capabilities;
@@ -694,6 +731,7 @@ mod tests {
     use dapper_dap_protocol::protocol::Request;
     use dapper_dap_protocol::protocol::Response;
     use dapper_dap_protocol::requests::ContinueArguments;
+    use dapper_dap_protocol::requests::DisconnectArguments;
     use dapper_dap_protocol::requests::EvaluateArguments;
     use dapper_dap_protocol::requests::InitializeRequestArguments;
     use dapper_dap_protocol::requests::LaunchRequestArguments;
@@ -1621,6 +1659,208 @@ mod tests {
         assert!(matches!(stop.event, EventKind::Stopped(_)));
     }
 
+    fn enqueue(
+        tx: &mpsc::UnboundedSender<ProxyRequest>,
+        command: RequestCommand,
+    ) -> oneshot::Receiver<PendingReply> {
+        let (result, reply) = oneshot::channel();
+        tx.send(ProxyRequest {
+            client_id: ClientId::new("blocked"),
+            request: Request::new(command),
+            dispatch: Dispatch::WhileWaiting,
+            result,
+        })
+        .unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_is_not_sent_when_the_writer_becomes_available() {
+        let (backend, mut adapter) = DuplexChannel::in_memory(4096);
+        let writer = Arc::new(tokio::sync::Mutex::new(backend.into_channels().1));
+        let guard = writer.lock().await;
+        let tracker =
+            DebugSessionTracker::new(SessionId::from("cancel"), DapperConfig::default(), None);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancelled = enqueue(
+            &tx,
+            RequestCommand::Continue(ContinueArguments {
+                thread_id: ThreadId(1),
+                ..Default::default()
+            }),
+        );
+        let sentinel = enqueue(&tx, RequestCommand::Threads);
+        drop(tx);
+        let mut forward = pin!(ProxyServer::handle_client_requests(
+            rx,
+            writer.clone(),
+            PendingReplies::default(),
+            Arc::new(AtomicI64::new(1)),
+            tracker.clone(),
+        ));
+        assert!(
+            forward
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(cancelled);
+        drop(guard);
+        forward.await.unwrap();
+        assert_eq!(sentinel.await.unwrap().seq, Seq(1));
+        assert_eq!(
+            adapter.recv().await.unwrap().unwrap(),
+            make_threads_request(1)
+        );
+        assert_eq!(tracker.reply_stamp().resume_generation, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_cleanup_outlives_its_bounded_handoff() {
+        let (backend, mut adapter) = DuplexChannel::in_memory(4096);
+        let writer = Arc::new(tokio::sync::Mutex::new(backend.into_channels().1));
+        let tracker = DebugSessionTracker::new("cleanup".into(), DapperConfig::default(), None);
+        tracker.track_message_to_client(&ok_response(
+            Seq(0),
+            ResponseBody::Initialize(Some(Capabilities {
+                supports_cancel_request: Some(true),
+                ..Default::default()
+            })),
+        ));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client = ProxyClient::new(
+            ClientId::new("cleanup"),
+            tx,
+            EventChannel::new_pair().0,
+            tracker.clone(),
+            DapperConfig::default(),
+            Arc::default(),
+        );
+        let forward = tokio::spawn(ProxyServer::handle_client_requests(
+            rx,
+            writer.clone(),
+            PendingReplies::default(),
+            Arc::new(AtomicI64::new(1)),
+            tracker,
+        ));
+        let request = tokio::spawn(async move {
+            client
+                .send_raw_dap_request(RequestCommand::Threads, false, 1)
+                .await
+        });
+        assert_eq!(
+            adapter.recv().await.unwrap().unwrap(),
+            make_threads_request(1)
+        );
+        let guard = writer.lock().await;
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<crate::client::RequestTimedOutError>());
+        drop(guard);
+        forward.await.unwrap().unwrap();
+        drop(writer);
+        assert_eq!(
+            adapter.recv().await.unwrap(),
+            Some(make_cancel_request(2, Some(1)).into())
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_disconnect_rechecks_ownership_after_waiting_for_the_writer() {
+        let (backend, mut adapter) = DuplexChannel::in_memory(4096);
+        let writer = Arc::new(tokio::sync::Mutex::new(backend.into_channels().1));
+        let guard = writer.lock().await;
+        let tracker =
+            DebugSessionTracker::new(SessionId::from("disconnect"), DapperConfig::default(), None);
+        let seq = Arc::new(AtomicI64::new(1));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reply = enqueue(&tx, RequestCommand::Disconnect(None));
+        drop(tx);
+        let mut secondary = pin!(ProxyServer::handle_client_requests(
+            rx,
+            writer.clone(),
+            PendingReplies::default(),
+            seq.clone(),
+            tracker.clone(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(secondary.as_mut().poll(&mut cx).is_pending());
+        let (main, mut initializer) = DuplexChannel::in_memory(4096);
+        let fallback = Request::new(RequestCommand::Disconnect(Some(
+            DisconnectArguments::default(),
+        )));
+        initializer.send(fallback.into()).await.unwrap();
+        drop(initializer);
+        let mut primary = pin!(ProxyServer::main_client_to_backend(
+            main.into_channels().0,
+            MainClient::Headless,
+            writer.clone(),
+            MessageRemapper::new(),
+            tracker,
+            seq,
+            None,
+        ));
+        assert!(primary.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+        secondary.await.unwrap();
+        primary.await.unwrap();
+        assert_eq!(
+            adapter.recv().await.unwrap().unwrap().seq(),
+            reply.await.unwrap().seq
+        );
+        drop(writer);
+        assert!(
+            adapter.recv().await.unwrap().is_none(),
+            "duplicate disconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_dispatch_does_not_complete_navigation() {
+        let (backend, _adapter) = DuplexChannel::in_memory(4096);
+        let writer = Arc::new(tokio::sync::Mutex::new(backend.into_channels().1));
+        let guard = writer.lock().await;
+        let tracker =
+            DebugSessionTracker::new(SessionId::from("dispatch"), DapperConfig::default(), None);
+        let replies = PendingReplies::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reply = enqueue(
+            &tx,
+            RequestCommand::Continue(ContinueArguments {
+                thread_id: ThreadId(1),
+                ..Default::default()
+            }),
+        );
+        drop(tx);
+        let mut forward = pin!(ProxyServer::handle_client_requests(
+            rx,
+            writer.clone(),
+            replies.clone(),
+            Arc::new(AtomicI64::new(1)),
+            tracker.clone(),
+        ));
+        assert!(
+            forward
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        replies.route(&make_stopped_event(), &tracker, MessageSource::Backend);
+        assert_eq!(tracker.reply_stamp().resume_generation, 0);
+        drop(guard);
+        forward.await.unwrap();
+
+        let mut stop = reply.await.unwrap().stop;
+        assert_eq!(
+            stop.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        replies.route(&make_stopped_event(), &tracker, MessageSource::Backend);
+        assert!(matches!(
+            stop.try_recv().unwrap().event,
+            EventKind::Stopped(_)
+        ));
+    }
+
     #[tokio::test]
     async fn navigate_delivers_a_stop_event_that_arrives_before_its_response() {
         let mut tp = TestProxy::new();
@@ -1695,9 +1935,12 @@ mod tests {
     #[test]
     fn a_reply_nobody_waits_for_is_dropped_on_the_next_request() {
         let replies = PendingReplies::default();
-        drop(replies.register(BackendSeq(Seq(1))));
-
-        let _waiting = replies.register(BackendSeq(Seq(2)));
+        let tracker = DebugSessionTracker::new("waiting".into(), DapperConfig::default(), None);
+        let mut request = Request::new(RequestCommand::Threads);
+        request.seq = Seq(1);
+        drop(replies.register(&tracker, &request));
+        request.seq = Seq(2);
+        let _waiting = replies.register(&tracker, &request);
 
         let inner = replies.locked();
         assert_eq!(
@@ -1719,15 +1962,27 @@ mod tests {
             DapperConfig::default(),
             None,
         );
-        let message = make_stopped_event();
-        let mut published = false;
-
-        ProxyServer::track_then_publish_message(&tracker, &message, MessageSource::Backend, || {
-            assert!(tracker.is_stopped());
-            published = true;
-        });
-
-        assert!(published);
+        let replies = PendingReplies::default();
+        let mut request = Request::new(RequestCommand::Continue(ContinueArguments {
+            thread_id: ThreadId(1),
+            ..Default::default()
+        }));
+        let (_, mut earlier) = replies.register(&tracker, &request);
+        let Message::Event(event) = make_stopped_event() else {
+            unreachable!()
+        };
+        let waiters = replies.track_event(&tracker, &event, MessageSource::Backend);
+        assert!(tracker.is_stopped());
+        request.seq = request.seq.next();
+        let (_, mut later) = replies.register(&tracker, &request);
+        for waiter in waiters {
+            waiter.send(event.clone()).unwrap();
+        }
+        assert_eq!(earlier.try_recv().unwrap(), event);
+        assert_eq!(
+            later.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
     }
 
     #[test]
@@ -1737,19 +1992,11 @@ mod tests {
             DapperConfig::default(),
             None,
         );
+        let replies = PendingReplies::default();
+        let (_, mut stop) = replies.register(&tracker, &Request::new(RequestCommand::Threads));
         let message = make_stopped_event();
-        let mut published = false;
-
-        ProxyServer::track_then_publish_message(
-            &tracker,
-            &message,
-            MessageSource::EventChannel,
-            || {
-                published = true;
-            },
-        );
-
-        assert!(published, "injected events must still reach clients");
+        replies.route(&message, &tracker, MessageSource::EventChannel);
+        assert_eq!(Message::Event(stop.try_recv().unwrap()), message);
         assert!(
             !tracker.is_stopped(),
             "a proxy-synthesized Stopped event is not evidence the debuggee stopped"

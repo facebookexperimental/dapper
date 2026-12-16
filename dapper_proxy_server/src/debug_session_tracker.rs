@@ -204,11 +204,17 @@ impl DebugSessionTracker {
         }
     }
 
+    pub(crate) fn is_redundant_disconnect(&self, request: &Request) -> bool {
+        Self::ends_session(request) && *self.disconnect.borrow() != SessionDisconnect::NotSent
+    }
+
+    fn ends_session(request: &Request) -> bool {
+        matches!(&request.command, RequestCommand::Disconnect(args)
+            if args.as_ref().and_then(|args| args.restart) != Some(true))
+    }
+
     pub(crate) fn track_execution_request_to_backend(&self, request: &Request) {
-        // A `disconnect` that is part of a restart does not end the session.
-        if let RequestCommand::Disconnect(args) = &request.command
-            && args.as_ref().and_then(|args| args.restart) != Some(true)
-        {
+        if Self::ends_session(request) {
             self.disconnect.send_if_modified(|disconnect| {
                 let first = *disconnect == SessionDisconnect::NotSent;
                 if first {

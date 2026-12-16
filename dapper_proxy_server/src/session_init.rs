@@ -2678,7 +2678,7 @@ mod tests {
         let control_plane = proxy.create_client(ClientId::new("control-plane"));
         let session_disconnect = control_plane.debug_session_tracker().session_disconnect();
         let (proxy_side, session_side) = DuplexChannel::in_memory(64 * 1024);
-        tokio::spawn(proxy.run(proxy_side));
+        tokio::spawn(proxy.run_headless(proxy_side));
 
         let mut session = SessionInitializer::new(launch_config(vec![], false), session_disconnect);
         if let Some(adapter_exit) = adapter_exit {
@@ -2762,7 +2762,7 @@ mod tests {
         let backend_activity = proxy.backend_activity();
         let session_disconnect = control_plane.debug_session_tracker().session_disconnect();
         let (proxy_side, session_side) = DuplexChannel::in_memory(64 * 1024);
-        let proxy_handle = tokio::spawn(proxy.run(proxy_side));
+        let proxy_handle = tokio::spawn(proxy.run_headless(proxy_side));
 
         let idle_timeout = Duration::from_secs(10);
         let session = SessionInitializer::new(launch_config(vec![], false), session_disconnect)

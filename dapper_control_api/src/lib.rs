@@ -12,9 +12,11 @@ pub use grpc::ControlPlaneServer;
 pub use grpc::DapperControlPlaneClient;
 pub use grpc::DeniedByAccessPolicy;
 pub use grpc::RejectedByDebugger;
+pub use grpc::is_session_mismatch;
 pub use grpc::is_transport_disconnect;
 pub use grpc::resolve_unique_session;
 pub use grpc::serve;
+pub use grpc::serve_with_session;
 
 mod enforced;
 

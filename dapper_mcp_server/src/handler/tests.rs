@@ -1346,8 +1346,9 @@ fn get_client_slow_path_checks_port_and_pid_and_evicts_dead_entries() {
         .expect("seed active session on port b");
     let handler = full_toolset_handler_with(env);
 
-    let stale_port_client = Arc::new(DapperControlPlaneClient::for_port(
+    let stale_port_client = Arc::new(DapperControlPlaneClient::for_session(
         session_a.control_plane_port.unwrap(),
+        &session_a.session_id,
     ));
     *handler.cached_client.write().unwrap() = Some(CachedClient {
         client: Arc::clone(&stale_port_client),
@@ -1372,8 +1373,9 @@ fn get_client_slow_path_checks_port_and_pid_and_evicts_dead_entries() {
 
     let mut wrong_pid_session = session_b.clone();
     wrong_pid_session.pid = session_b.pid.wrapping_add(1);
-    let stale_pid_client = Arc::new(DapperControlPlaneClient::for_port(
+    let stale_pid_client = Arc::new(DapperControlPlaneClient::for_session(
         session_b.control_plane_port.unwrap(),
+        &session_b.session_id,
     ));
     *handler.cached_client.write().unwrap() = Some(CachedClient {
         client: Arc::clone(&stale_pid_client),
@@ -2305,6 +2307,186 @@ impl Drop for FakeSession {
         self.server.handle.abort();
         let _ = self.store.delete(&self.session);
     }
+}
+
+#[tokio::test]
+async fn port_and_id_calls_do_not_share_clients_on_a_reused_port() -> anyhow::Result<()> {
+    let fake = FakeControlPlane::default();
+    let calls = Arc::clone(&fake.expansions);
+    let server =
+        dapper_control_api::serve_with_session(None, fake, Policy::UNRESTRICTED, Some("b".into()))
+            .await?;
+    let port = Some(server.port);
+    let handler = full_toolset_handler_with(McpServerEnv {
+        control_port: port,
+        ..isolated_env()
+    });
+    let b = SessionInfo::generate("b".into(), port, None, None, None);
+    let a = SessionInfo {
+        session_id: "a".into(),
+        started_at: b.started_at - 1,
+        ..b.clone()
+    };
+    handler.sessions.save(&a)?;
+    handler.sessions.save(&b)?;
+    assert_eq!(handler.resolve_session(None)?.session_id, a.session_id);
+
+    let tool = "debug_threads_command";
+    let first = call_tool_e2e_with(handler.clone(), tool, json!({})).await?;
+    assert_eq!(first.is_error, Some(false), "{}", text_of(&first));
+    let explicit = call_tool_e2e_with(handler.clone(), tool, json!({"session_id": "a"})).await?;
+    assert_eq!(explicit.is_error, Some(true));
+    assert!(text_of(&explicit).contains("different debug session"));
+    assert_eq!(handler.last_session().as_ref(), Some(&a.session_id));
+
+    handler.get_client(Some(&a.session_id))?;
+    let next = call_tool_e2e_with(handler.clone(), tool, json!({})).await?;
+    assert_eq!(next.is_error, Some(false), "{}", text_of(&next));
+    let pinned = full_toolset_handler_with(McpServerEnv {
+        startup_session_id: Some(a.session_id.clone()),
+        control_port: port,
+        sessions: handler.sessions.clone(),
+        ..isolated_env()
+    });
+    let rejected = call_tool_e2e_with(pinned.clone(), tool, json!({})).await?;
+    assert_eq!(rejected.is_error, Some(true));
+    assert!(text_of(&rejected).contains("different debug session"));
+    let overridden = call_tool_e2e_with(pinned, tool, json!({"session_id": "b"})).await?;
+    assert_eq!(overridden.is_error, Some(false), "{}", text_of(&overridden));
+    assert_eq!(*calls.lock().unwrap(), [("threads", Expansion::ALL); 3]);
+    handler.sessions.delete(&a)?;
+    handler.sessions.delete(&b)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_uses_the_requested_record_even_with_a_cached_port_client() -> anyhow::Result<()> {
+    let (_listener, mut a) = live_session("a");
+    a.debugger_args = Some(json!({"program": "first"}));
+    let b = SessionInfo {
+        session_id: "b".into(),
+        debugger_args: Some(json!({"program": "second"})),
+        ..a.clone()
+    };
+    let handler = full_toolset_handler_with(McpServerEnv {
+        control_port: a.control_plane_port,
+        ..isolated_env()
+    });
+    handler.sessions.save(&a)?;
+    handler.sessions.save(&b)?;
+    handler.get_client(None)?;
+    for (args, expected) in [(json!({"session_id": "b"}), "second"), (json!({}), "first")] {
+        let result = call_tool_e2e_with(handler.clone(), "debug_config_command", args).await?;
+        let config: Value = serde_json::from_str(text_of(&result))?;
+        assert_eq!(config["debugger_args"]["program"], expected);
+    }
+    handler.sessions.delete(&a)?;
+    handler.sessions.delete(&b)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_port_only_call_still_obeys_the_proxy_policy() -> anyhow::Result<()> {
+    let fake = FakeSession::start_under(
+        FakeControlPlane {
+            stop_outcome: FakeStopOutcome::Ok,
+            ..Default::default()
+        },
+        Policy::try_new(Preset::Minimal.operations())?,
+    )
+    .await;
+    let handler = full_toolset_handler_with(McpServerEnv {
+        control_port: Some(fake.server.port),
+        ..fake.env()
+    });
+    let client = handler.get_client(None)?;
+    assert!(client.is_port_only());
+    let error = client.stop().await.unwrap_err();
+    assert!(error.is::<DeniedByAccessPolicy>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_mismatch_evicts_the_client_without_replaying_the_call() -> anyhow::Result<()> {
+    let fake = FakeControlPlane::default();
+    let calls = Arc::clone(&fake.expansions);
+    let server =
+        dapper_control_api::serve_with_session(None, fake, Policy::UNRESTRICTED, Some("b".into()))
+            .await?;
+    let handler = full_toolset_handler();
+    let a = SessionInfo::generate("a".into(), Some(server.port), None, None, None);
+    let b = SessionInfo::generate("b".into(), Some(server.port), None, None, None);
+    handler.sessions.save(&a)?;
+    let pinned = full_toolset_handler_with(McpServerEnv {
+        startup_session_id: Some(a.session_id.clone()),
+        sessions: handler.sessions.clone(),
+        ..isolated_env()
+    });
+    for (target, tool) in [
+        (&handler, "debug_status_command"),
+        (&handler, "debug_stop_command"),
+        (&handler, "debug_thread_snapshot"),
+        (&pinned, "debug_threads_command"),
+    ] {
+        let result = call_tool_e2e_with(target.clone(), tool, json!({})).await?;
+        assert_eq!(result.is_error, Some(true), "{tool}: {}", text_of(&result));
+        assert!(
+            text_of(&result).contains("different debug session"),
+            "{tool}: {}",
+            text_of(&result)
+        );
+        assert!(target.cached().is_none(), "{tool} kept the stale client");
+    }
+
+    let stale = full_toolset_handler_with(McpServerEnv {
+        sessions: handler.sessions.clone(),
+        ..isolated_env()
+    });
+    stale.get_client(None)?;
+    handler.sessions.delete(&a)?;
+    handler.sessions.save(&b)?;
+    let tool = "debug_threads_command";
+    let rejected = call_tool_e2e_with(stale.clone(), tool, json!({})).await?;
+    assert_eq!(rejected.is_error, Some(true));
+    assert!(stale.cached().is_none());
+    assert_eq!(stale.last_session().as_ref(), Some(&a.session_id));
+    let missing = call_tool_e2e_with(pinned, tool, json!({})).await?;
+    assert_eq!(missing.is_error, Some(true));
+    let explicit = call_tool_e2e_with(stale, tool, json!({"session_id": "a"})).await?;
+    assert_eq!(explicit.is_error, Some(true));
+    assert!(calls.lock().unwrap().is_empty());
+
+    let next = call_tool_e2e_with(handler.clone(), tool, json!({})).await?;
+    assert_eq!(next.is_error, Some(false), "{}", text_of(&next));
+    assert_eq!(handler.last_session().as_ref(), Some(&b.session_id));
+    assert_eq!(*calls.lock().unwrap(), [("threads", Expansion::ALL)]);
+    handler.sessions.delete(&b)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_mismatch_does_not_evict_a_replacement_client() -> anyhow::Result<()> {
+    let server = dapper_control_api::serve_with_session(
+        None,
+        FakeControlPlane::default(),
+        Policy::UNRESTRICTED,
+        Some("b".into()),
+    )
+    .await?;
+    let handler = full_toolset_handler();
+    let a = SessionInfo::generate("a".into(), Some(server.port), None, None, None);
+    let b = SessionInfo::generate("b".into(), Some(server.port), None, None, None);
+    handler.sessions.save(&a)?;
+    let (cached, client) = handler.client_for(None, None).unwrap();
+    handler.sessions.delete(&a)?;
+    handler.sessions.save(&b)?;
+    let replacement = handler.get_client(Some(&b.session_id))?;
+    let error = client.stop().await.unwrap_err();
+    assert!(is_session_mismatch(&error));
+    handler.client_err(&cached, "Error stopping session", &error);
+    assert!(Arc::ptr_eq(&handler.get_client(None)?, &replacement));
+    handler.sessions.delete(&b)?;
+    Ok(())
 }
 
 #[tokio::test]

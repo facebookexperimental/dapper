@@ -74,6 +74,7 @@ use tonic::Response;
 use tonic::Status;
 use tonic::TimeoutExpired;
 use tonic::metadata::Ascii;
+use tonic::metadata::BinaryMetadataValue;
 use tonic::metadata::MetadataMap;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
@@ -85,6 +86,8 @@ use tonic::transport::Server;
 use crate::ControlPlaneResult;
 use crate::enforced::Enforced;
 use crate::protocol::DapperControlPlane;
+
+const EXPECTED_SESSION_KEY: &str = "dapper-expected-session-bin";
 
 pub struct ControlPlaneServer {
     pub handle: JoinHandle<anyhow::Result<()>>,
@@ -131,6 +134,20 @@ pub async fn serve<T>(
 where
     T: DapperControlPlane + 'static,
 {
+    serve_with_session(port, control_plane, access, None).await
+}
+
+/// Serve a proxy's control plane with its debug session identity so callers
+/// can detect a port reused between discovery and dispatch.
+pub async fn serve_with_session<T>(
+    port: Option<Port>,
+    control_plane: T,
+    access: impl Into<AccessControl>,
+    session_id: Option<SessionId>,
+) -> anyhow::Result<ControlPlaneServer>
+where
+    T: DapperControlPlane + 'static,
+{
     // Try to bind to the control plane port early
     let addr = format!("127.0.0.1:{}", port.map_or(0, |p| p.get()));
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -141,12 +158,33 @@ where
     let actual_port = Port::try_new(bound_port).context("bound port should be non-zero")?;
 
     let handler = DapperControlPlaneHandler::new(control_plane, access.into());
+    let check_target = move |request: Request<()>| {
+        // Port-only callers and clients predating this check send no ID.
+        if let Some(actual) = &session_id
+            && request
+                .metadata()
+                .get_all_bin(EXPECTED_SESSION_KEY)
+                .iter()
+                .any(|value| {
+                    !value
+                        .to_bytes()
+                        .is_ok_and(|id| id == actual.as_str().as_bytes())
+                })
+        {
+            return Err(ErrorKind::SessionMismatch
+                .status("The control port belongs to a different debug session"));
+        }
+        Ok(request)
+    };
 
     let (shutdown_signal, shutdown_requested) = oneshot::channel();
     let handle = tokio::spawn(async move {
         let incoming = TcpListenerStream::new(listener);
         Server::builder()
-            .add_service(DapperControlPlaneServer::new(handler))
+            .add_service(DapperControlPlaneServer::with_interceptor(
+                handler,
+                check_target,
+            ))
             .serve_with_incoming_shutdown(incoming, async {
                 // A dropped `ControlPlaneServer` keeps serving; only `shutdown` stops it.
                 if shutdown_requested.await.is_err() {
@@ -553,9 +591,30 @@ enum ErrorKind {
     DapRequestRejected,
     /// The session's access policy does not allow the call ([`NotPermitted`]).
     OperationNotPermitted,
+    SessionMismatch,
 }
 
 impl ErrorKind {
+    fn status(self, message: impl Into<String>) -> Status {
+        let code = match self {
+            Self::SessionMismatch => Code::FailedPrecondition,
+            Self::DapRequestRejected | Self::OperationNotPermitted => Code::Unknown,
+        };
+        let mut metadata = MetadataMap::new();
+        metadata.insert(ERROR_KIND_KEY, MetadataValue::from_static(self.into()));
+        Status::with_metadata(code, message, metadata)
+    }
+
+    fn from_status(status: &Status) -> Option<Self> {
+        status
+            .metadata()
+            .get(ERROR_KIND_KEY)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    }
+
     fn of(e: &anyhow::Error) -> Option<Self> {
         if e.is::<DapRequestRejected>() {
             Some(Self::DapRequestRejected)
@@ -645,9 +704,7 @@ fn error_status(e: &anyhow::Error) -> Status {
     let Some(kind) = ErrorKind::of(e) else {
         return Status::unknown(message);
     };
-    let mut metadata = MetadataMap::new();
-    metadata.insert(ERROR_KIND_KEY, MetadataValue::from_static(kind.into()));
-    Status::with_metadata(Code::Unknown, message, metadata)
+    kind.status(message)
 }
 
 /// The evaluate context an `EvalRequest` names. A client that predates the
@@ -669,16 +726,19 @@ fn status_error(status: Status) -> anyhow::Error {
         return anyhow::Error::new(status);
     }
     let message = status.message().to_owned();
-    let kind = status
-        .metadata()
-        .get(ERROR_KIND_KEY)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok());
-    match kind {
+    match ErrorKind::from_status(&status) {
         Some(ErrorKind::DapRequestRejected) => anyhow::Error::new(RejectedByDebugger(message)),
         Some(ErrorKind::OperationNotPermitted) => anyhow::Error::new(DeniedByAccessPolicy(message)),
-        None => anyhow::Error::msg(message),
+        Some(ErrorKind::SessionMismatch) | None => anyhow::Error::msg(message),
     }
+}
+
+/// Whether the proxy rejected the call because a different debug session owns the port.
+pub fn is_session_mismatch(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Status>().is_some_and(|status| {
+        status.code() == Code::FailedPrecondition
+            && ErrorKind::from_status(status) == Some(ErrorKind::SessionMismatch)
+    })
 }
 
 /// Whether `err` is a post-connect gRPC transport disconnect (e.g. a pre-drain
@@ -724,10 +784,10 @@ fn control_plane_client(channel: Channel, interceptor: CallMetadataInterceptor) 
         .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
 }
 
-/// Attaches a client's override token and [`CallInfo`](crate::CallInfo) to
-/// every call.
+/// Attaches the target identity, override token and call information to each RPC.
 #[derive(Clone, Default)]
 struct CallMetadataInterceptor {
+    expected_session: Option<BinaryMetadataValue>,
     override_token: Option<MetadataValue<Ascii>>,
     call_info: crate::CallInfo,
 }
@@ -753,6 +813,11 @@ impl Interceptor for CallMetadataInterceptor {
             request
                 .metadata_mut()
                 .insert(OVERRIDE_TOKEN_KEY, token.clone());
+        }
+        if let Some(id) = &self.expected_session {
+            request
+                .metadata_mut()
+                .insert_bin(EXPECTED_SESSION_KEY, id.clone());
         }
         self.call_info.attach(request.metadata_mut());
         Ok(request)
@@ -928,7 +993,10 @@ fn expansion_to_proto(expansion: Expansion) -> ProtoExpansion {
 /// the unique active session from a store, re-resolved on each call.
 #[derive(Debug, Clone)]
 enum ClientTarget {
-    Port(Port),
+    Port {
+        port: Port,
+        session_id: Option<SessionId>,
+    },
     Discover {
         store: SessionStore,
         scope_id: Option<ScopeId>,
@@ -949,7 +1017,30 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 impl DapperControlPlaneClient {
     /// A client for the control plane listening on a known port.
     pub fn for_port(port: Port) -> Self {
-        Self::with_target(ClientTarget::Port(port))
+        Self::with_target(ClientTarget::Port {
+            port,
+            session_id: None,
+        })
+    }
+
+    /// Whether calls target just a port, without checking the debug session identity.
+    pub fn is_port_only(&self) -> bool {
+        matches!(
+            self.target,
+            ClientTarget::Port {
+                session_id: None,
+                ..
+            }
+        )
+    }
+
+    /// A client for a debug session resolved to `port`. A proxy supporting
+    /// target checks rejects the call if another session has taken the port.
+    pub fn for_session(port: Port, id: &SessionId) -> Self {
+        Self::with_target(ClientTarget::Port {
+            port,
+            session_id: Some(id.clone()),
+        })
     }
 
     /// A client that discovers the unique active session in `store`
@@ -1000,7 +1091,7 @@ impl DapperControlPlaneClient {
     #[cfg(test)]
     pub(crate) fn resolve_port(&self) -> anyhow::Result<(Port, Option<SessionId>)> {
         match &self.target {
-            ClientTarget::Port(p) => Ok((*p, None)),
+            ClientTarget::Port { port, session_id } => Ok((*port, session_id.clone())),
             ClientTarget::Discover { store, scope_id } => Self::discover_port(store, scope_id),
         }
     }
@@ -1013,7 +1104,7 @@ impl DapperControlPlaneClient {
 
     async fn get_client(&self) -> anyhow::Result<GrpcClient> {
         let (port, proxy_session_id) = match &self.target {
-            ClientTarget::Port(p) => (*p, None),
+            ClientTarget::Port { port, session_id } => (*port, session_id.clone()),
             ClientTarget::Discover { store, scope_id } => {
                 let store = store.clone();
                 let scope_id = scope_id.clone();
@@ -1051,7 +1142,12 @@ impl DapperControlPlaneClient {
             );
         }
 
-        Ok(control_plane_client(channel, self.interceptor.clone()))
+        let mut interceptor = self.interceptor.clone();
+        if let Some(id) = proxy_session_id {
+            interceptor.expected_session =
+                Some(BinaryMetadataValue::from_bytes(id.as_str().as_bytes()));
+        }
+        Ok(control_plane_client(channel, interceptor))
     }
 }
 
@@ -2057,6 +2153,55 @@ mod tests {
             .stop()
             .await
             .context("a dropped `ControlPlaneServer` should keep serving")
+    }
+
+    #[test]
+    fn an_untagged_failed_precondition_is_not_a_session_mismatch() {
+        let error = status_error(Status::failed_precondition(
+            "The control port belongs to a different debug session",
+        ));
+        assert!(!is_session_mismatch(&error));
+    }
+
+    #[tokio::test]
+    async fn a_reused_port_cannot_redirect_an_id_targeted_stop() -> anyhow::Result<()> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let server = serve_with_session(
+            None,
+            TestServer::new(stopped.clone()),
+            Policy::UNRESTRICTED,
+            Some(SessionId::from("replacement")),
+        )
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let store = SessionStore::at(dir.path());
+        let mut session =
+            SessionInfo::generate("original".into(), Some(server.port), None, None, None);
+        store.save(&session)?;
+        let pinned = crate::SessionTarget::Session {
+            id: session.session_id.clone(),
+            scope: None,
+        }
+        .client(&store)?;
+        let discovery = DapperControlPlaneClient::discover(store.clone(), None);
+        for client in [&pinned, &discovery] {
+            let error = client.stop().await.unwrap_err();
+            assert!(is_session_mismatch(&error));
+            assert_eq!(
+                error.downcast_ref::<Status>().unwrap().code(),
+                Code::FailedPrecondition
+            );
+            assert!(!stopped.load(Ordering::Relaxed));
+        }
+        store.delete(&session)?;
+        session.session_id = SessionId::from("replacement");
+        store.save(&session)?;
+        discovery.stop().await?;
+        assert!(stopped.load(Ordering::Relaxed));
+        DapperControlPlaneClient::for_port(server.port)
+            .status()
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]

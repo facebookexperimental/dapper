@@ -24,6 +24,7 @@ use dapper_control_api::DapperControlPlaneClient;
 use dapper_control_api::DeniedByAccessPolicy;
 use dapper_control_api::RejectedByDebugger;
 use dapper_control_api::RenderedResponse;
+use dapper_control_api::is_session_mismatch;
 use dapper_control_api::is_transport_disconnect;
 use dapper_control_api::render;
 use dapper_control_api::resolve_unique_session;
@@ -307,8 +308,20 @@ impl McpHandler {
         err_text(self.config.output_format, text)
     }
 
+    fn evict_on_mismatch(&self, client: &Arc<DapperControlPlaneClient>, e: &anyhow::Error) {
+        if is_session_mismatch(e) {
+            self.evict_cached_if_same(client);
+        }
+    }
+
     /// A tool error for the control-plane failure `e`, prefixed with `ctx`.
-    fn client_err(&self, ctx: &str, e: &anyhow::Error) -> CallToolResult {
+    fn client_err(
+        &self,
+        client: &Arc<DapperControlPlaneClient>,
+        ctx: &str,
+        e: &anyhow::Error,
+    ) -> CallToolResult {
+        self.evict_on_mismatch(client, e);
         flag_tool_call(
             ToolCallFlag::RejectedByDebugger,
             e.is::<RejectedByDebugger>(),
@@ -445,12 +458,16 @@ impl McpHandler {
             }
         };
         let resolved_id = session.session_id.clone();
+        let port_only = self.control_port.is_some()
+            && self.startup_session_id.is_none()
+            && session_id.is_none();
 
         let reused = self
             .cached()
             .as_ref()
             .filter(|cached| {
-                cached.session.session_id == resolved_id
+                cached.client.is_port_only() == port_only
+                    && cached.session.session_id == resolved_id
                     && cached.session.control_plane_port == session.control_plane_port
                     && cached.session.pid == session.pid
             })
@@ -462,7 +479,11 @@ impl McpHandler {
                 let port = session
                     .control_plane_port
                     .context("the resolved session has no control plane port")?;
-                let client = Arc::new(DapperControlPlaneClient::for_port(port));
+                let client = Arc::new(if port_only {
+                    DapperControlPlaneClient::for_port(port)
+                } else {
+                    DapperControlPlaneClient::for_session(port, &resolved_id)
+                });
                 *self.cached_mut() = Some(CachedClient {
                     client: Arc::clone(&client),
                     session,
@@ -481,24 +502,18 @@ impl McpHandler {
         Ok(client)
     }
 
-    /// Helper to get client or return a CallToolResult error
-    fn get_client_or_error(
-        &self,
-        session_id: Option<&SessionId>,
-    ) -> Result<Arc<DapperControlPlaneClient>, CallToolResult> {
-        self.get_client(session_id)
-            .map_err(|e| self.err(format!("Error connecting to session: {:#}", e)))
-    }
-
-    /// Resolve the session client and attach this tool call's caller and
-    /// reason metadata while reusing the cached gRPC connection.
+    /// Keep the original cache entry for conditional eviction alongside the
+    /// handle carrying this call's metadata.
     fn client_for(
         &self,
         session_id: Option<&SessionId>,
         reason: Option<String>,
-    ) -> Result<DapperControlPlaneClient, CallToolResult> {
-        self.get_client_or_error(session_id)
-            .map(|client| client.with_call_info(self.call_info(reason)))
+    ) -> Result<(Arc<DapperControlPlaneClient>, DapperControlPlaneClient), CallToolResult> {
+        let cached = self
+            .get_client(session_id)
+            .map_err(|e| self.err(format!("Error connecting to session: {e:#}")))?;
+        let client = cached.with_call_info(self.call_info(reason));
+        Ok((cached, client))
     }
 
     /// Bound an already-rendered DAP payload, spilling oversized text to a
@@ -543,13 +558,13 @@ impl McpHandler {
         err_ctx: &str,
         f: impl AsyncFnOnce(DapperControlPlaneClient) -> anyhow::Result<ControlPlaneResult<T>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let client = match self.client_for(session_id, reason) {
+        let (cached, client) = match self.client_for(session_id, reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
         Ok(match f(client).await {
             Ok(result) => render_result(&result, &self.config),
-            Err(e) => self.client_err(err_ctx, &e),
+            Err(e) => self.client_err(&cached, err_ctx, &e),
         })
     }
 
@@ -563,7 +578,7 @@ impl McpHandler {
         let Parameters(SessionTargeted {
             session_id, reason, ..
         }) = request;
-        let client = match self.client_for(session_id.as_ref(), reason) {
+        let (cached, client) = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -575,7 +590,7 @@ impl McpHandler {
                 };
                 render_result(&result, &config)
             }
-            Err(e) => self.client_err("Error getting status", &e),
+            Err(e) => self.client_err(&cached, "Error getting status", &e),
         })
     }
 
@@ -870,20 +885,20 @@ Example:
         let Parameters(SessionTargeted {
             session_id, reason, ..
         }) = request;
-        let client = match self.get_client_or_error(session_id.as_ref()) {
+        let (cached, client) = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
-        match client.with_call_info(self.call_info(reason)).stop().await {
+        match client.stop().await {
             Ok(()) => {}
             Err(e) if is_transport_disconnect(&e) => {
                 // Pre-drain proxies exit right after receiving `stop`, closing
                 // the HTTP/2 stream before flushing the reply.
                 tracing::debug!(error = %e, "Control plane disconnected during stop");
             }
-            Err(e) => return Ok(self.client_err("Error stopping session", &e)),
+            Err(e) => return Ok(self.client_err(&cached, "Error stopping session", &e)),
         }
-        self.evict_cached_if_same(&client);
+        self.evict_cached_if_same(&cached);
         let result = ControlPlaneResult {
             result: "Dapper proxy server stopped.",
             context: None,
@@ -1036,7 +1051,7 @@ Response is JSON from the debug adapter."#
                     timeout_seconds,
                 },
         }) = request;
-        let client = match self.client_for(session_id.as_ref(), reason) {
+        let (cached, client) = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1066,7 +1081,7 @@ Response is JSON from the debug adapter."#
                     flag_tool_call(ToolCallFlag::TimedOut, result.timed_out());
                     ok_text(Self::bounded_dap_text(result.to_string()).await)
                 }
-                Err(e) => self.client_err(&format!("DAP request '{command}' failed"), &e),
+                Err(e) => self.client_err(&cached, &format!("DAP request '{command}' failed"), &e),
             },
         )
     }
@@ -1093,7 +1108,7 @@ Response is JSON from the debug adapter."#
             Err(e) => return Ok(self.err(format!("{e:#}"))),
         };
 
-        let client = match self.client_for(session_id.as_ref(), reason) {
+        let (cached, client) = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1120,7 +1135,7 @@ Response is JSON from the debug adapter."#
                     }
                     _ => ok_text(Self::bounded_dap_text(result.to_string()).await),
                 },
-                Err(e) => self.client_err("Error reading memory", &e),
+                Err(e) => self.client_err(&cached, "Error reading memory", &e),
             },
         )
     }
@@ -1150,7 +1165,7 @@ Response is JSON from the debug adapter."#
             }
         };
 
-        let client = match self.client_for(session_id.as_ref(), reason) {
+        let (cached, client) = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1181,7 +1196,7 @@ Response is JSON from the debug adapter."#
                     }
                     _ => ok_text(Self::bounded_dap_text(result.to_string()).await),
                 },
-                Err(e) => self.client_err("Error writing memory", &e),
+                Err(e) => self.client_err(&cached, "Error writing memory", &e),
             },
         )
     }
@@ -1201,7 +1216,7 @@ Response is JSON from the debug adapter."#
             reason,
             inner: req,
         }) = request;
-        let client = match self.client_for(session_id.as_ref(), reason) {
+        let (cached, client) = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1210,7 +1225,7 @@ Response is JSON from the debug adapter."#
         // so any expansion would be discarded.
         let threads_result = match client.threads(Expansion::NONE).await {
             Ok(r) => r.result,
-            Err(e) => return Ok(self.client_err("Error getting threads", &e)),
+            Err(e) => return Ok(self.client_err(&cached, "Error getting threads", &e)),
         };
 
         let (stack_depth, max_threads) = clamp_snapshot_limits(&req);
@@ -1224,7 +1239,7 @@ Response is JSON from the debug adapter."#
             .collect();
 
         let entries: Vec<serde_json::Value> = if req.include_stacks {
-            let client = client.clone();
+            let cached = &cached;
             stream::iter(visible_threads)
                 .map(|thread| {
                     let client = client.clone();
@@ -1243,6 +1258,7 @@ Response is JSON from the debug adapter."#
                                         .expect("StackFrame is plain serializable");
                             }
                             Err(e) => {
+                                self.evict_on_mismatch(cached, &e);
                                 tracing::warn!(
                                     thread_id = thread.id.0,
                                     error = %e,

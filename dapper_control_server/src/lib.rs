@@ -297,7 +297,9 @@ pub async fn start_control_plane(params: ControlPlaneParams) -> anyhow::Result<C
         child_teardown,
     };
 
-    let result = dapper_control_api::serve(port, handler, access).await;
+    let result =
+        dapper_control_api::serve_with_session(port, handler, access, Some(session_id.clone()))
+            .await;
 
     let port = result.as_ref().ok().map(|server| server.port);
     proxy_client

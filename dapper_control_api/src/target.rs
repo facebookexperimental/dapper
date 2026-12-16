@@ -64,7 +64,7 @@ impl SessionTarget {
                 let port = session
                     .control_plane_port
                     .with_context(|| format!("session {id} has no control plane port"))?;
-                Ok(DapperControlPlaneClient::for_port(port))
+                Ok(DapperControlPlaneClient::for_session(port, id))
             }
             Self::Discover { scope } => Ok(DapperControlPlaneClient::discover(
                 store.clone(),

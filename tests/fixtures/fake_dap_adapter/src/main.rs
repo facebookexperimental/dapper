@@ -55,6 +55,11 @@ struct Args {
     /// The source path of the one stack frame the adapter reports.
     #[arg(long, default_value = "/fake/fake.rs")]
     source_path: String,
+    /// Put this text everywhere the debuggee's own data can appear: an output
+    /// event, the entry stop's description and text, and the value of a local
+    /// variable, so a test can check where it ends up.
+    #[arg(long)]
+    secret: Option<String>,
 }
 
 static SEQ: AtomicI64 = AtomicI64::new(1);
@@ -175,12 +180,17 @@ async fn send_reverse_request<W: AsyncWrite + Unpin>(
     write_message(writer, request).await
 }
 
-fn stopped_body(reason: &str) -> Value {
-    json!({
+fn stopped_body(reason: &str, secret: Option<&str>) -> Value {
+    let mut body = json!({
         "reason": reason,
         "threadId": 1,
         "allThreadsStopped": true,
-    })
+    });
+    if let Some(secret) = secret {
+        body["description"] = json!(secret);
+        body["text"] = json!(secret);
+    }
+    body
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -201,9 +211,11 @@ async fn main() -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
-    let evaluate_body = args
-        .evaluate_result_bytes
-        .map(|bytes| json!({ "result": "x".repeat(bytes), "variablesReference": 0 }));
+    let evaluate_body = match (&args.evaluate_result_bytes, &args.secret) {
+        (Some(bytes), _) => Some(json!({ "result": "x".repeat(*bytes), "variablesReference": 0 })),
+        (None, Some(secret)) => Some(json!({ "result": secret, "variablesReference": 0 })),
+        (None, None) => None,
+    };
 
     while let Some(message) = read_message(&mut reader).await? {
         // A `response` here is the ack to our reverse request, not a new
@@ -251,7 +263,15 @@ async fn main() -> Result<()> {
             }
             "configurationDone" => {
                 send_response(&mut stdout, request_seq, "configurationDone", None).await?;
-                send_event(&mut stdout, "stopped", Some(stopped_body("entry"))).await?;
+                if let Some(secret) = &args.secret {
+                    let output = json!({ "category": "stdout", "output": format!("{secret}\n") });
+                    send_event(&mut stdout, "output", Some(output)).await?;
+                    let custom =
+                        json!({ "category": format!("{secret}-category"), "output": "x\n" });
+                    send_event(&mut stdout, "output", Some(custom)).await?;
+                }
+                let entry = stopped_body("entry", args.secret.as_deref());
+                send_event(&mut stdout, "stopped", Some(entry)).await?;
                 // Emit the reverse request only after the handshake is fully
                 // complete, mirroring how real adapters (e.g. debugpy with
                 // subProcess) request a child session once the parent is live.
@@ -283,6 +303,22 @@ async fn main() -> Result<()> {
                 });
                 send_response(&mut stdout, request_seq, "stackTrace", Some(body)).await?;
             }
+            "scopes" if args.secret.is_some() => {
+                let body = json!({
+                    "scopes": [{ "name": "Locals", "variablesReference": 7, "expensive": false }],
+                });
+                send_response(&mut stdout, request_seq, "scopes", Some(body)).await?;
+            }
+            "variables" if args.secret.is_some() => {
+                let key = format!("'{}-key'", args.secret.as_deref().unwrap_or_default());
+                let body = json!({
+                    "variables": [
+                        { "name": "token", "value": args.secret, "variablesReference": 0 },
+                        { "name": key, "evaluateName": format!("table[{key}]"), "value": "1", "variablesReference": 0 },
+                    ],
+                });
+                send_response(&mut stdout, request_seq, "variables", Some(body)).await?;
+            }
             "evaluate" if evaluate_body.is_some() => {
                 send_response(&mut stdout, request_seq, "evaluate", evaluate_body.clone()).await?;
             }
@@ -304,7 +340,7 @@ async fn main() -> Result<()> {
             }
             "continue" | "next" | "stepIn" | "stepOut" | "stepBack" | "reverseContinue" => {
                 send_response(&mut stdout, request_seq, &command, None).await?;
-                send_event(&mut stdout, "stopped", Some(stopped_body("step"))).await?;
+                send_event(&mut stdout, "stopped", Some(stopped_body("step", None))).await?;
             }
             "disconnect" | "terminate" => {
                 if command == "disconnect"

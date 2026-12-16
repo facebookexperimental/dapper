@@ -464,11 +464,7 @@ impl DebugSessionTracker {
         }
     }
 
-    /// Track breakpoints when source path is explicitly known.
-    /// This is used by the MCP set_breakpoints command where the source path is known upfront.
-    /// `requested_source_path` is the original path from the caller; `resolved_source_path`
-    /// is the path the debug adapter response reported, if any.
-    /// Returns a diff of breakpoints to add and remove.
+    /// Replace a source's breakpoints and compute the changes visible to the main client.
     pub fn track_breakpoints_with_source(
         &self,
         requested_source_path: &str,
@@ -476,24 +472,11 @@ impl DebugSessionTracker {
         new_breakpoints: Vec<BreakpointInfo>,
     ) -> BreakpointDiff {
         self.with_inner(|inner| {
-            // Read only a direct entry under `resolved_source_path`: following
-            // `resolved`'s own alias would diff against another key that
-            // `replace_source` leaves untouched.
-            let old_breakpoints = resolved_source_path
-                .filter(|path| !path.is_empty())
-                .and_then(|resolved| inner.breakpoint_state.breakpoints.get(resolved).cloned())
-                .unwrap_or_else(|| {
-                    inner
-                        .breakpoint_state
-                        .get_breakpoints(requested_source_path)
-                });
-            let diff = Self::compute_breakpoint_diff(&old_breakpoints, &new_breakpoints);
-            inner.breakpoint_state.replace_source(
+            inner.breakpoint_state.replace_with_diff(
                 requested_source_path,
                 resolved_source_path,
                 new_breakpoints,
-            );
-            diff
+            )
         })
     }
 
@@ -611,44 +594,6 @@ impl DebugSessionTracker {
             output_history_file,
             ..Default::default()
         })
-    }
-
-    /// Compute the difference between old and new breakpoints
-    fn compute_breakpoint_diff(
-        old_breakpoints: &[BreakpointInfo],
-        new_breakpoints: &[BreakpointInfo],
-    ) -> BreakpointDiff {
-        let mut old_matched = vec![false; old_breakpoints.len()];
-        let mut to_add = Vec::new();
-
-        for new_bp in new_breakpoints {
-            if let Some(old_idx) = old_breakpoints
-                .iter()
-                .enumerate()
-                .position(|(i, old_bp)| !old_matched[i] && old_bp == new_bp)
-            {
-                old_matched[old_idx] = true;
-            } else {
-                to_add.push(new_bp.clone());
-            }
-        }
-
-        let to_remove: Vec<_> = old_breakpoints
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| !old_matched[i])
-            .map(|(_, old_bp)| old_bp.clone())
-            .collect();
-
-        tracing::debug!(
-            to_add_count = to_add.len(),
-            to_add_lines = ?to_add.iter().map(|bp| (bp.line, bp.id)).collect::<Vec<_>>(),
-            to_remove_count = to_remove.len(),
-            to_remove_lines = ?to_remove.iter().map(|bp| (bp.line, bp.id)).collect::<Vec<_>>(),
-            "Breakpoint diff computed"
-        );
-
-        BreakpointDiff { to_add, to_remove }
     }
 }
 
@@ -1725,7 +1670,7 @@ mod tests {
         let old = vec![breakpoint_at(10, None)];
         let new = vec![breakpoint_at(10, Some("x > 1"))];
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(&old, &new);
+        let diff = BreakpointDiff::between(&old, &new);
         assert_eq!(diff.to_remove, old);
         assert_eq!(diff.to_add, new);
     }
@@ -1735,7 +1680,7 @@ mod tests {
         let old = vec![breakpoint_at(10, None), breakpoint_at(20, None)];
         let new = vec![breakpoint_at(10, None)];
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(&old, &new);
+        let diff = BreakpointDiff::between(&old, &new);
         assert!(
             diff.to_add.is_empty(),
             "dropping a line adds nothing: {:?}",
@@ -1748,7 +1693,7 @@ mod tests {
     fn test_compute_breakpoint_diff_ignores_unchanged_breakpoints() {
         let breakpoints = vec![breakpoint_at(10, None), breakpoint_at(20, Some("x > 1"))];
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(&breakpoints, &breakpoints);
+        let diff = BreakpointDiff::between(&breakpoints, &breakpoints);
         assert!(
             diff.to_add.is_empty() && diff.to_remove.is_empty(),
             "identical breakpoints must produce no events: {diff:?}"
@@ -2290,27 +2235,23 @@ mod tests {
         let col15 = bp(10, Some(15), 2, None);
         let col15_cond = bp(10, Some(15), 2, Some("x > 0"));
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(
+        let diff = BreakpointDiff::between(
             &[col5.clone(), col15.clone()],
             &[col15.clone(), col5.clone()],
         );
         assert!(diff.to_add.is_empty() && diff.to_remove.is_empty());
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(
-            &[col5.clone(), col15.clone()],
-            std::slice::from_ref(&col5),
-        );
+        let diff =
+            BreakpointDiff::between(&[col5.clone(), col15.clone()], std::slice::from_ref(&col5));
         assert!(diff.to_add.is_empty());
         assert_eq!(diff.to_remove, vec![col15.clone()]);
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(
-            std::slice::from_ref(&col5),
-            &[col5.clone(), col15.clone()],
-        );
+        let diff =
+            BreakpointDiff::between(std::slice::from_ref(&col5), &[col5.clone(), col15.clone()]);
         assert_eq!(diff.to_add, vec![col15.clone()]);
         assert!(diff.to_remove.is_empty());
 
-        let diff = DebugSessionTracker::compute_breakpoint_diff(
+        let diff = BreakpointDiff::between(
             &[col5.clone(), col15.clone()],
             &[col5.clone(), col15_cond.clone()],
         );
@@ -2319,7 +2260,7 @@ mod tests {
 
         let moved = bp(12, Some(5), 1, None);
         let newcomer = bp(10, Some(5), 3, None);
-        let diff = DebugSessionTracker::compute_breakpoint_diff(
+        let diff = BreakpointDiff::between(
             std::slice::from_ref(&col5),
             &[newcomer.clone(), moved.clone()],
         );

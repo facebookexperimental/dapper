@@ -21,6 +21,45 @@ pub struct BreakpointDiff {
     pub to_remove: Vec<BreakpointInfo>,
 }
 
+impl BreakpointDiff {
+    pub(super) fn between(
+        old_breakpoints: &[BreakpointInfo],
+        new_breakpoints: &[BreakpointInfo],
+    ) -> Self {
+        let mut old_matched = vec![false; old_breakpoints.len()];
+        let mut to_add = Vec::new();
+
+        for new_bp in new_breakpoints {
+            if let Some(old_idx) = old_breakpoints
+                .iter()
+                .enumerate()
+                .position(|(i, old_bp)| !old_matched[i] && old_bp == new_bp)
+            {
+                old_matched[old_idx] = true;
+            } else {
+                to_add.push(new_bp.clone());
+            }
+        }
+
+        let to_remove: Vec<_> = old_breakpoints
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !old_matched[i])
+            .map(|(_, old_bp)| old_bp.clone())
+            .collect();
+
+        tracing::debug!(
+            to_add_count = to_add.len(),
+            to_add_lines = ?to_add.iter().map(|bp| (bp.line, bp.id)).collect::<Vec<_>>(),
+            to_remove_count = to_remove.len(),
+            to_remove_lines = ?to_remove.iter().map(|bp| (bp.line, bp.id)).collect::<Vec<_>>(),
+            "Breakpoint diff computed"
+        );
+
+        Self { to_add, to_remove }
+    }
+}
+
 /// Tracks setBreakpoints requests to match with responses
 #[derive(Debug, Clone)]
 struct PendingBreakpointRequest {
@@ -92,27 +131,46 @@ impl BreakpointState {
         }
     }
 
-    /// Replace all of a source's breakpoints, as a `setBreakpoints` response does,
-    /// keyed by the adapter's resolved path (`resolved`, else a recorded alias).
-    pub(super) fn replace_source(
+    pub(super) fn replace_with_diff(
         &mut self,
         requested: &str,
         resolved: Option<&str>,
         breakpoints: Vec<BreakpointInfo>,
-    ) {
+    ) -> BreakpointDiff {
+        let displaced = self.replace_source(requested, resolved, breakpoints);
+        let installed = self
+            .breakpoints
+            .get(self.resolve_alias(requested))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        BreakpointDiff::between(&displaced, installed)
+    }
+
+    /// Replace all of a source's breakpoints, as a `setBreakpoints` response does,
+    /// keyed by the adapter's resolved path (`resolved`, else a recorded alias).
+    /// Return only entries actually displaced, never a target another alias kept.
+    fn replace_source(
+        &mut self,
+        requested: &str,
+        resolved: Option<&str>,
+        breakpoints: Vec<BreakpointInfo>,
+    ) -> Vec<BreakpointInfo> {
         let previous = self.path_aliases.remove(requested);
         let key = resolved
             .filter(|path| !path.is_empty())
             .or(previous.as_deref())
             .unwrap_or(requested)
             .to_owned();
-        if let Some(previous) = previous.filter(|previous| *previous != key) {
-            self.remove_unless_aliased(&previous);
-        }
+        let mut displaced = previous
+            .filter(|previous| *previous != key)
+            .and_then(|previous| self.remove_unless_aliased(&previous))
+            .unwrap_or_default();
         if key != requested {
             // Dropped even if another source aliases it: a surviving direct
             // entry would shadow this source's alias in `get_breakpoints`.
-            self.breakpoints.remove(requested);
+            if let Some(direct) = self.breakpoints.remove(requested) {
+                displaced.extend(direct);
+            }
             self.path_aliases.retain(|alias, target| {
                 if target == requested {
                     if alias == &key {
@@ -123,30 +181,34 @@ impl BreakpointState {
                 true
             });
         }
-        if breakpoints.is_empty() {
+        let old = if breakpoints.is_empty() {
             if requested == key {
-                self.breakpoints.remove(&key);
                 self.path_aliases.retain(|_, target| target != &key);
+                self.breakpoints.remove(&key)
             } else {
-                self.remove_unless_aliased(&key);
-                if !self.breakpoints.contains_key(&key) {
-                    self.path_aliases.retain(|_, target| target != &key);
-                }
+                self.remove_unless_aliased(&key)
             }
         } else {
             if key != requested {
                 self.record_path_alias(requested, &key);
             }
-            self.update_breakpoints(&key, breakpoints);
+            self.breakpoints.insert(key, breakpoints)
+        };
+        if let Some(mut old) = old {
+            old.append(&mut displaced);
+            return old;
         }
+        displaced
     }
 
-    fn remove_unless_aliased(&mut self, key: &str) {
-        if !self.path_aliases.values().any(|target| target == key) {
-            self.breakpoints.remove(key);
+    fn remove_unless_aliased(&mut self, key: &str) -> Option<Vec<BreakpointInfo>> {
+        if self.path_aliases.values().any(|target| target == key) {
+            return None;
         }
+        self.breakpoints.remove(key)
     }
 
+    #[cfg(test)]
     /// Update breakpoints for a source file directly (for explicit source path)
     fn update_breakpoints(&mut self, source_path: &str, breakpoints: Vec<BreakpointInfo>) {
         self.breakpoints
@@ -1165,12 +1227,13 @@ mod tests {
         let mut state = BreakpointState::new();
         state.replace_source("/a.rs", Some("/shared.rs"), vec![resolved_breakpoint(10)]);
         state.replace_source("/b.rs", Some("/shared.rs"), vec![resolved_breakpoint(10)]);
-        state.replace_source(
+        let diff = state.replace_with_diff(
             "/a.rs",
             Some("/elsewhere.rs"),
             vec![resolved_breakpoint(20)],
         );
-
+        assert!(diff.to_remove.is_empty());
+        assert_eq!(diff.to_add, [resolved_breakpoint(20)]);
         assert_eq!(state.get_breakpoints("/b.rs")[0].line, 10);
         assert_eq!(state.get_breakpoints("/a.rs")[0].line, 20);
     }
@@ -1180,7 +1243,9 @@ mod tests {
         let mut state = BreakpointState::new();
         state.replace_source("/a.rs", Some("/shared.rs"), vec![resolved_breakpoint(10)]);
         state.replace_source("/b.rs", Some("/shared.rs"), vec![resolved_breakpoint(10)]);
-        state.replace_source("/a.rs", None, vec![]);
+        let diff = state.replace_with_diff("/a.rs", None, vec![]);
+        assert!(diff.to_remove.is_empty());
+        assert!(diff.to_add.is_empty());
 
         assert_eq!(
             state.get_breakpoints("/b.rs")[0].line,
@@ -1191,6 +1256,18 @@ mod tests {
             state.get_breakpoints("/a.rs").is_empty(),
             "/a.rs was cleared"
         );
+        let last = state.replace_with_diff("/b.rs", None, vec![]);
+        assert_eq!(last.to_remove, [resolved_breakpoint(10)]);
+    }
+
+    #[test]
+    fn retargeting_an_alias_diffs_both_displaced_sets() {
+        let mut state = BreakpointState::new();
+        state.replace_source("/a", Some("/first"), vec![resolved_breakpoint(10)]);
+        state.replace_source("/second", None, vec![resolved_breakpoint(20)]);
+        let diff = state.replace_with_diff("/a", Some("/second"), vec![resolved_breakpoint(20)]);
+        assert_eq!(diff.to_remove, [resolved_breakpoint(10)]);
+        assert!(diff.to_add.is_empty());
     }
 
     #[test]

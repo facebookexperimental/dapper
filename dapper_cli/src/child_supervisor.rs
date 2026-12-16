@@ -113,6 +113,7 @@ struct ChildEntry {
 #[derive(Clone, Default)]
 struct ChildRegistry {
     inner: Arc<Mutex<ChildRegistryInner>>,
+    teardown_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -225,6 +226,7 @@ impl ChildTeardown {
     /// a wedged + SIGKILLed child proxy can orphan its adapter. A drained pid may
     /// also name a since-reaped child (pid reuse is slow enough to accept).
     pub(crate) async fn teardown(&self) {
+        let guard = self.registry.teardown_lock.clone().lock_owned().await;
         let children = self.registry.begin_shutdown();
         if children.is_empty() {
             return;
@@ -235,6 +237,16 @@ impl ChildTeardown {
             signal_child_group(entry.pid, libc::SIGTERM);
         }
         let deadline = Instant::now() + self.grace;
+        let cleanup = tokio::spawn(async move {
+            Self::finish_teardown(children, deadline).await;
+            drop(guard);
+        });
+        if let Err(e) = cleanup.await {
+            warn!("child teardown task failed: {e}");
+        }
+    }
+
+    async fn finish_teardown(children: Vec<ChildEntry>, deadline: Instant) {
         for mut entry in children {
             if timeout_at(deadline, &mut entry.exited).await.is_err() {
                 signal_child_group(entry.pid, libc::SIGKILL);
@@ -1293,6 +1305,40 @@ mod tests {
         };
         teardown.teardown().await;
         assert_eq!(teardown.registry.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_teardown_waits_for_cleanup_even_if_first_caller_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("child.json");
+        tokio::fs::write(&config_path, b"{}").await.unwrap();
+        let teardown = ChildTeardown {
+            registry: ChildRegistry::default(),
+            grace: Duration::from_secs(3600),
+        };
+        let (exit, exited) = oneshot::channel();
+        teardown.registry.insert(ChildEntry {
+            pid: u32::MAX,
+            config_path: config_path.clone(),
+            exited,
+        });
+
+        let stop = teardown_hook(teardown.clone());
+        let mut first = stop();
+        let mut second = stop();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(teardown.registry.live_count(), 0);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(config_path.exists());
+        drop(exit);
+        tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("teardown should finish after child exit");
+        assert!(!config_path.exists());
     }
 
     #[tokio::test]

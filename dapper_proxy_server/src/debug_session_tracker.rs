@@ -6,6 +6,10 @@
 mod breakpoint_state;
 mod exception_filter_state;
 mod execution_state;
+
+pub use execution_state::DispatchStamp;
+pub use execution_state::ReadTarget;
+pub use execution_state::ReplyStamp;
 mod history_writer;
 mod output_state;
 mod tracker_inner;
@@ -493,6 +497,14 @@ impl DebugSessionTracker {
                 writer.ensure_thread_started();
             }
         }
+    }
+
+    pub fn dispatch_stamp(&self, target: ReadTarget) -> DispatchStamp {
+        self.with_inner(|inner| inner.execution_state.dispatch_stamp(target))
+    }
+
+    pub fn reply_stamp(&self) -> ReplyStamp {
+        self.with_inner(|inner| inner.execution_state.reply_stamp())
     }
 
     pub fn response_context(&self) -> Option<dapper_session::ResponseContext> {

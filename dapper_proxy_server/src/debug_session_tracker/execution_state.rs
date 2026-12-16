@@ -3,8 +3,10 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use dapper_dap_protocol::capabilities::Capabilities;
 use dapper_dap_protocol::data_types::Seq;
@@ -63,6 +65,65 @@ enum ExecutionStatus {
     Exited,
 }
 
+/// Which thread(s) a read inspects, for checking whether that target was
+/// stopped when the read was dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadTarget {
+    AllThreads,
+    Thread(ThreadId),
+    AnyThread,
+}
+
+/// Execution snapshot when a read request is dispatched to the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchStamp {
+    pub version: u64,
+    pub resume_generation: u64,
+    pub target_stopped: bool,
+    pub resume_in_flight: bool,
+}
+
+/// Execution snapshot when a read response arrives from the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyStamp {
+    pub version: u64,
+    pub resume_generation: u64,
+}
+
+impl DispatchStamp {
+    /// The stop version this read belongs to when the target was stopped at
+    /// dispatch, no move was in flight, and neither execution version nor
+    /// resume generation changed before `reply`.
+    pub fn attribute(self, reply: &ReplyStamp) -> Option<u64> {
+        (self.target_stopped
+            && !self.resume_in_flight
+            && self.version == reply.version
+            && self.resume_generation == reply.resume_generation)
+            .then_some(self.version)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingMove {
+    thread: Option<ThreadId>,
+    stopped: bool,
+}
+
+fn remove_first_move(queue: &mut VecDeque<Option<ThreadId>>, key: Option<ThreadId>) -> bool {
+    let Some(index) = queue.iter().position(|entry| *entry == key) else {
+        return false;
+    };
+    queue.remove(index);
+    true
+}
+
+fn is_move_stop_reason(reason: &StoppedReason) -> bool {
+    matches!(
+        reason,
+        StoppedReason::Step | StoppedReason::Goto | StoppedReason::Entry
+    ) || matches!(reason, StoppedReason::Other(name) if name == "restart")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExecutionState {
     current: ExecutionStatus,
@@ -70,6 +131,15 @@ pub(crate) struct ExecutionState {
     pending_restart_seq: Option<Seq>,
     stopped_during_restart: bool,
     version: u64,
+    /// Advances whenever any client dispatches a request that moves the
+    /// debuggee, before it is written to the adapter.
+    resume_generation: u64,
+    /// `goto` (scoped to its thread) and `restartFrame` requests the adapter
+    /// hasn't answered, ordered by sequence number.
+    pending_moves: BTreeMap<i64, PendingMove>,
+    /// Succeeded `goto`/`restartFrame` moves whose `stopped` event has not
+    /// arrived yet, in FIFO order (`None` for `restartFrame`).
+    moves_awaiting_stop: VecDeque<Option<ThreadId>>,
 }
 
 impl Default for ExecutionState {
@@ -80,6 +150,9 @@ impl Default for ExecutionState {
             pending_restart_seq: None,
             stopped_during_restart: false,
             version: 1,
+            resume_generation: 0,
+            pending_moves: BTreeMap::new(),
+            moves_awaiting_stop: VecDeque::new(),
         }
     }
 }
@@ -96,7 +169,6 @@ impl ExecutionState {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_all_stopped(&self) -> bool {
         match &self.current {
             ExecutionStatus::Live {
@@ -108,7 +180,6 @@ impl ExecutionState {
         }
     }
 
-    #[cfg(test)]
     fn any_thread_stopped(&self) -> bool {
         match &self.current {
             ExecutionStatus::Live {
@@ -120,7 +191,6 @@ impl ExecutionState {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_thread_stopped(&self, thread_id: ThreadId) -> bool {
         match &self.current {
             ExecutionStatus::Live {
@@ -144,6 +214,30 @@ impl ExecutionState {
     #[cfg(test)]
     fn version(&self) -> u64 {
         self.version
+    }
+
+    /// The stamp of a read dispatched now that reads `target`.
+    pub(super) fn dispatch_stamp(&self, target: ReadTarget) -> DispatchStamp {
+        DispatchStamp {
+            version: self.version,
+            resume_generation: self.resume_generation,
+            target_stopped: match target {
+                ReadTarget::AllThreads => self.is_all_stopped(),
+                ReadTarget::Thread(thread_id) => self.is_thread_stopped(thread_id),
+                ReadTarget::AnyThread => self.any_thread_stopped(),
+            },
+            resume_in_flight: !self.pending_execution_requests.is_empty()
+                || self.pending_restart_seq.is_some()
+                || self.pending_moves.values().any(|pending| !pending.stopped)
+                || !self.moves_awaiting_stop.is_empty(),
+        }
+    }
+
+    pub(super) fn reply_stamp(&self) -> ReplyStamp {
+        ReplyStamp {
+            version: self.version,
+            resume_generation: self.resume_generation,
+        }
     }
 
     pub(super) fn summary(&self) -> dapper_session::VersionedExecutionStateSummary {
@@ -288,6 +382,8 @@ impl ExecutionState {
         match &request.command {
             RequestCommand::Launch(_) | RequestCommand::Attach(_) => {
                 self.pending_execution_requests.clear();
+                self.pending_moves.clear();
+                self.moves_awaiting_stop.clear();
                 self.pending_restart_seq = None;
                 self.stopped_during_restart = false;
                 self.set_all_running();
@@ -295,6 +391,24 @@ impl ExecutionState {
             RequestCommand::Restart(_) => {
                 self.pending_restart_seq = Some(request.seq);
                 self.stopped_during_restart = false;
+            }
+            RequestCommand::Goto(args) => {
+                self.pending_moves.insert(
+                    request.seq.as_i64(),
+                    PendingMove {
+                        thread: Some(args.thread_id),
+                        stopped: false,
+                    },
+                );
+            }
+            RequestCommand::RestartFrame(_) => {
+                self.pending_moves.insert(
+                    request.seq.as_i64(),
+                    PendingMove {
+                        thread: None,
+                        stopped: false,
+                    },
+                );
             }
             RequestCommand::Continue(ContinueArguments {
                 thread_id,
@@ -326,6 +440,12 @@ impl ExecutionState {
                 single_thread,
                 ..
             }) => {
+                if single_thread.unwrap_or(false) {
+                    self.moves_awaiting_stop
+                        .retain(|entry| *entry != Some(*thread_id));
+                } else {
+                    self.moves_awaiting_stop.clear();
+                }
                 self.pending_execution_requests.insert(
                     request.seq,
                     PendingExecutionRequest {
@@ -338,6 +458,7 @@ impl ExecutionState {
             }
             _ => return,
         }
+        self.resume_generation += 1;
         tracing::trace!(state = ?self, "Execution state changed");
     }
 
@@ -346,6 +467,12 @@ impl ExecutionState {
         response: &Response,
         capabilities: Option<&Capabilities>,
     ) {
+        if let Some(pending) = self.pending_moves.remove(&response.request_seq.as_i64())
+            && response.success
+            && !pending.stopped
+        {
+            self.moves_awaiting_stop.push_back(pending.thread);
+        }
         // Check pending restart by request_seq before matching ResponseBody: failed,
         // error-body, or oversized restart responses parse as ResponseBody::Unknown,
         // and unmatched restart responses must not clobber a newer pending restart.
@@ -439,32 +566,89 @@ impl ExecutionState {
                 }
 
                 let all_stopped = stopped.all_threads_stopped.unwrap_or(false);
+                let move_reason = is_move_stop_reason(&stopped.reason);
+                let mut supersedes_pending = false;
                 for pending in self.pending_execution_requests.values_mut() {
                     if all_stopped || stopped.thread_id == Some(pending.thread_id) {
+                        supersedes_pending |= !pending.superseded;
                         pending.superseded = true;
                     } else if let Some(tid) = stopped.thread_id {
                         pending.concurrent_stopped_threads.insert(tid);
                     }
                 }
+                let thread_was_resumed = stopped
+                    .thread_id
+                    .is_some_and(|tid| !self.is_thread_stopped(tid) || supersedes_pending);
+                let can_match_restart_frame = matches!(&stopped.reason, StoppedReason::Other(name) if name == "restart")
+                    || (move_reason && !thread_was_resumed);
+                let consumed_awaiting = if all_stopped {
+                    let before = self.moves_awaiting_stop.len();
+                    let mut seen = HashSet::new();
+                    let mut removed_none = false;
+                    self.moves_awaiting_stop.retain(|entry| match entry {
+                        Some(tid) if seen.insert(*tid) => false,
+                        None if !removed_none => {
+                            removed_none = true;
+                            false
+                        }
+                        _ => true,
+                    });
+                    self.moves_awaiting_stop.len() < before
+                } else if let Some(tid) = stopped.thread_id
+                    && remove_first_move(&mut self.moves_awaiting_stop, Some(tid))
+                {
+                    true
+                } else if stopped.thread_id.is_none() {
+                    move_reason && self.moves_awaiting_stop.pop_front().is_some()
+                } else {
+                    can_match_restart_frame
+                        && remove_first_move(&mut self.moves_awaiting_stop, None)
+                };
+                let mut consumed_move = consumed_awaiting;
+                if !consumed_awaiting
+                    && let Some(pending) = self.pending_moves.values_mut().find(|pending| {
+                        !pending.stopped
+                            && ((pending.thread.is_some() && pending.thread == stopped.thread_id)
+                                || (stopped.thread_id.is_none() && (all_stopped || move_reason))
+                                || (pending.thread.is_none()
+                                    && (all_stopped || can_match_restart_frame)))
+                    })
+                {
+                    pending.stopped = true;
+                    consumed_move = true;
+                }
+                let supersedes_resume = supersedes_pending || consumed_move;
                 if all_stopped {
                     self.set_all_stopped(stopped);
                 } else {
-                    self.mark_thread_stopped(stopped);
+                    self.mark_thread_stopped(stopped, supersedes_resume);
                 }
             }
             EventKind::Continued(continued) => {
                 let all_continued = continued.all_threads_continued.unwrap_or(true);
                 if all_continued {
+                    self.moves_awaiting_stop.clear();
                     self.set_all_running();
                 } else {
+                    self.moves_awaiting_stop
+                        .retain(|entry| *entry != Some(continued.thread_id));
                     self.mark_thread_running(continued.thread_id);
                 }
             }
             EventKind::Thread(thread) if thread.reason == ThreadReason::Exited => {
+                self.moves_awaiting_stop
+                    .retain(|entry| *entry != Some(thread.thread_id));
+                for pending in self.pending_moves.values_mut() {
+                    if pending.thread == Some(thread.thread_id) {
+                        pending.stopped = true;
+                    }
+                }
                 self.forget_thread(thread.thread_id);
             }
             EventKind::Exited(_) | EventKind::Terminated(_) => {
                 self.supersede_pending_requests(|_| true);
+                self.pending_moves.clear();
+                self.moves_awaiting_stop.clear();
                 self.current = ExecutionStatus::Exited;
                 self.version += 1;
             }
@@ -509,7 +693,9 @@ impl ExecutionState {
         false
     }
 
-    fn mark_thread_stopped(&mut self, stopped: &StoppedEventBody) {
+    /// A stop that ends a resume still awaiting its reply is a new stop even
+    /// when it looks like the one before: the thread ran in between.
+    fn mark_thread_stopped(&mut self, stopped: &StoppedEventBody, supersedes_resume: bool) {
         let Some(tid) = stopped.thread_id else {
             tracing::warn!(
                 "Received stopped event without allThreadsStopped=true and without threadId"
@@ -527,7 +713,7 @@ impl ExecutionState {
                 let inserted_stopped =
                     *remainder_status == RemainderStatus::Running && stopped_threads.insert(tid);
                 let updated_info = Self::update_stop_info(stop_info, stopped);
-                if removed_running || inserted_stopped || updated_info {
+                if removed_running || inserted_stopped || updated_info || supersedes_resume {
                     self.version += 1;
                 }
             }
@@ -622,6 +808,7 @@ mod tests {
     use std::sync::Mutex;
 
     use dapper_dap_protocol::capabilities::Capabilities;
+    use dapper_dap_protocol::data_types::FrameId;
     use dapper_dap_protocol::data_types::Seq;
     use dapper_dap_protocol::data_types::ThreadId;
     use dapper_dap_protocol::enums::StoppedReason;
@@ -635,9 +822,11 @@ mod tests {
     use dapper_dap_protocol::protocol::Request;
     use dapper_dap_protocol::protocol::Response;
     use dapper_dap_protocol::requests::ContinueArguments;
+    use dapper_dap_protocol::requests::GotoArguments;
     use dapper_dap_protocol::requests::LaunchRequestArguments;
     use dapper_dap_protocol::requests::RequestCommand;
     use dapper_dap_protocol::requests::RestartArguments;
+    use dapper_dap_protocol::requests::RestartFrameArguments;
     use dapper_dap_protocol::requests::ReverseContinueArguments;
     use dapper_dap_protocol::responses::ContinueResponseBody;
     use dapper_dap_protocol::responses::ResponseBody;
@@ -2857,6 +3046,242 @@ mod tests {
         assert_eq!(
             stop_info(&inner),
             breakpoint_stop_info_for(Some(ThreadId(3)))
+        );
+    }
+
+    #[test]
+    fn a_stop_that_ends_a_resume_in_flight_is_a_new_stop_even_when_it_looks_the_same() {
+        let inner = make_test_inner();
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: 1.into(),
+                command: RequestCommand::Launch(LaunchRequestArguments::default()),
+            }),
+        );
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, false));
+        let first = es(&inner).version;
+        track_from(&inner, &continue_request(10, 1));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, false));
+        let second = es(&inner).version;
+        assert_ne!(first, second, "thread 1 ran and stopped again");
+
+        track_to(&inner, &continue_response(10, false));
+        assert_eq!(
+            es(&inner).version,
+            second,
+            "the late reply to the resume the stop ended changes nothing"
+        );
+        assert!(es(&inner).is_thread_stopped(1.into()));
+    }
+
+    #[test]
+    fn a_goto_or_restart_frame_moves_the_stop_out_from_under_reads_in_flight() {
+        for command in [
+            RequestCommand::Goto(GotoArguments {
+                thread_id: ThreadId(1),
+                target_id: 7,
+                ..Default::default()
+            }),
+            RequestCommand::RestartFrame(RestartFrameArguments {
+                frame_id: FrameId(3),
+                ..Default::default()
+            }),
+        ] {
+            let inner = make_test_inner();
+            track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+            let before = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            track_from(
+                &inner,
+                &Message::Request(Request {
+                    seq: 30.into(),
+                    command,
+                }),
+            );
+            let during = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            let reply = es(&inner).reply_stamp();
+            assert_eq!(
+                before.attribute(&reply),
+                None,
+                "a read in flight across the move belongs to no stop"
+            );
+            assert_eq!(
+                during.attribute(&reply),
+                None,
+                "nor does one sent while the move is in flight"
+            );
+
+            track_to(
+                &inner,
+                &Message::Response(Response {
+                    seq: 31.into(),
+                    request_seq: 30.into(),
+                    success: true,
+                    message: None,
+                    body: ResponseBody::Goto,
+                }),
+            );
+            let between = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            assert_eq!(
+                between.attribute(&es(&inner).reply_stamp()),
+                None,
+                "a read between the move's reply and its stopped event belongs to no stop"
+            );
+
+            track_to(&inner, &stopped(StoppedReason::Goto, 1, true));
+            let after = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            assert!(
+                after.attribute(&es(&inner).reply_stamp()).is_some(),
+                "reads after the move's stop belong to it"
+            );
+        }
+
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: 40.into(),
+                command: RequestCommand::Goto(GotoArguments {
+                    thread_id: ThreadId(1),
+                    target_id: 7,
+                    ..Default::default()
+                }),
+            }),
+        );
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 41.into(),
+                request_seq: 40.into(),
+                success: false,
+                message: Some("rejected".to_owned()),
+                body: ResponseBody::Goto,
+            }),
+        );
+        let after_fail = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+        assert!(
+            after_fail.attribute(&es(&inner).reply_stamp()).is_some(),
+            "a failed move leaves the stop usable"
+        );
+    }
+
+    #[test]
+    fn single_thread_resume_keeps_pending_restart_frame_awaiting_stop() {
+        let single_thread_caps = Capabilities {
+            supports_single_thread_execution_requests: Some(true),
+            ..Default::default()
+        };
+        for stop_reason in [StoppedReason::Breakpoint, StoppedReason::Step] {
+            let inner = make_test_inner();
+            inner.lock().unwrap().adapter_capabilities = Some(single_thread_caps.clone());
+            track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+            track_from(
+                &inner,
+                &Message::Request(Request {
+                    seq: 50.into(),
+                    command: RequestCommand::RestartFrame(RestartFrameArguments {
+                        frame_id: FrameId(1),
+                        ..Default::default()
+                    }),
+                }),
+            );
+            track_to(
+                &inner,
+                &Message::Response(Response {
+                    seq: 51.into(),
+                    request_seq: 50.into(),
+                    success: true,
+                    message: None,
+                    body: ResponseBody::RestartFrame,
+                }),
+            );
+
+            // Single-thread next on thread 2 stops (with Breakpoint or Step);
+            // thread 1's restartFrame stop still has not arrived.
+            track_from(
+                &inner,
+                &Message::Request(Request {
+                    seq: 52.into(),
+                    command: RequestCommand::Next(NextArguments {
+                        thread_id: ThreadId(2),
+                        single_thread: Some(true),
+                        ..Default::default()
+                    }),
+                }),
+            );
+            track_to(
+                &inner,
+                &Message::Response(Response {
+                    seq: 53.into(),
+                    request_seq: 52.into(),
+                    success: true,
+                    message: None,
+                    body: ResponseBody::Next,
+                }),
+            );
+            track_to(&inner, &stopped(stop_reason, 2, false));
+
+            let before_restart_stop = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            assert_eq!(
+                before_restart_stop.attribute(&es(&inner).reply_stamp()),
+                None,
+                "single-thread resume on thread 2 must not clear pending restartFrame"
+            );
+
+            track_to(
+                &inner,
+                &stopped(StoppedReason::Other("restart".to_owned()), 1, false),
+            );
+            let after_restart_stop = es(&inner).dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            assert!(
+                after_restart_stop
+                    .attribute(&es(&inner).reply_stamp())
+                    .is_some(),
+                "reads after restartFrame's stopped event attribute to the new stop"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_single_thread_goto_stops_bump_version() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Goto, 1, false));
+        let first_version = es(&inner)
+            .dispatch_stamp(ReadTarget::Thread(ThreadId(1)))
+            .attribute(&es(&inner).reply_stamp())
+            .expect("initial goto stop should attribute");
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: 60.into(),
+                command: RequestCommand::Goto(GotoArguments {
+                    thread_id: ThreadId(1),
+                    target_id: 9,
+                    ..Default::default()
+                }),
+            }),
+        );
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: 61.into(),
+                request_seq: 60.into(),
+                success: true,
+                message: None,
+                body: ResponseBody::Goto,
+            }),
+        );
+        track_to(&inner, &stopped(StoppedReason::Goto, 1, false));
+        let second_version = es(&inner)
+            .dispatch_stamp(ReadTarget::Thread(ThreadId(1)))
+            .attribute(&es(&inner).reply_stamp())
+            .expect("second goto stop should attribute");
+
+        assert_ne!(
+            first_version, second_version,
+            "repeated single-thread goto stops must receive distinct stop versions"
         );
     }
 }

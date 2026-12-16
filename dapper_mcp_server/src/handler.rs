@@ -409,6 +409,9 @@ impl McpHandler {
                 };
                 if let Some((client, session)) = candidate {
                     if session.is_active() {
+                        if let Some(id) = session_id {
+                            self.set_last_session_id(id);
+                        }
                         record_proxy_session_id(&want);
                         tracing::info!(
                             cache_hit = true,

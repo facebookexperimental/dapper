@@ -320,13 +320,6 @@ fn get_client_fast_path_respects_cached_session_liveness() {
         "explicit session should return the cached client"
     );
 
-    // The fast path must not mutate last_session_id (only resolve_session does).
-    assert_eq!(
-        *handler.last_session_id.lock().unwrap(),
-        Some(sid.clone()),
-        "fast-path hit must leave last_session_id unchanged"
-    );
-
     // A dead cached session (no reachable port -> not active): the fast path
     // must fall through. With an explicit id that resolves to no active
     // session, the slow path errors rather than serving the stale client.
@@ -353,6 +346,29 @@ fn live_session(id: &str) -> (TcpListener, SessionInfo) {
     let port = Port::try_new(listener.local_addr().unwrap().port()).unwrap();
     let session = SessionInfo::generate(id.into(), Some(port), None, None, None);
     (listener, session)
+}
+
+#[test]
+fn an_explicit_cache_hit_becomes_the_next_implicit_target() {
+    let (_listener_a, a) = live_session("a");
+    let (_listener_b, b) = live_session("b");
+    let handler = full_toolset_handler();
+    handler.sessions.save(&a).unwrap();
+    handler.sessions.save(&b).unwrap();
+
+    let a_client = handler.get_client(Some(&a.session_id)).unwrap();
+    let selected = handler.resolve_session(Some(&b.session_id)).unwrap();
+    assert_eq!(selected.session_id, b.session_id);
+    let explicit = handler.get_client(Some(&a.session_id)).unwrap();
+    let implicit = handler.get_client(None).unwrap();
+    handler.sessions.delete(&a).unwrap();
+    handler.sessions.delete(&b).unwrap();
+
+    assert!(Arc::ptr_eq(&a_client, &explicit));
+    assert!(
+        Arc::ptr_eq(&explicit, &implicit),
+        "the last explicit target was A"
+    );
 }
 
 #[test]

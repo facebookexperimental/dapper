@@ -289,6 +289,10 @@ impl Proxy {
         );
         let control_client = proxy_server.create_client(ClientId::new("control-plane"));
 
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
         // Teardown hook for child sessions (set below for headless + Unix +
         // autoSpawn). Used by the control-plane `stop` and the shutdown cascade so
         // children are torn down before the parent.
@@ -357,7 +361,25 @@ impl Proxy {
             (server_channel, Some(handle))
         } else if let Some(tcp_port) = self.client_port {
             tracing::info!("Starting TCP server for DAP client on port {}", tcp_port);
-            (DuplexChannel::from_tcp_server(tcp_port).await?, None)
+            #[cfg(unix)]
+            let accepted = tokio::select! {
+                result = DuplexChannel::from_tcp_server(tcp_port) => Some(result),
+                _ = sigterm.recv() => None,
+                _ = tokio::signal::ctrl_c() => None,
+            };
+            #[cfg(not(unix))]
+            let accepted = tokio::select! {
+                result = DuplexChannel::from_tcp_server(tcp_port) => Some(result),
+                _ = tokio::signal::ctrl_c() => None,
+            };
+            match accepted {
+                Some(Ok(channel)) => (channel, None),
+                Some(Err(error)) => return Err(error),
+                None => {
+                    tracing::info!("Received shutdown signal while waiting for DAP client");
+                    return Ok(0);
+                }
+            }
         } else {
             (DuplexChannel::from_stdio(), None)
         };
@@ -419,10 +441,6 @@ impl Proxy {
                 None
             }
         };
-
-        #[cfg(unix)]
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
         let (needs_shutdown, exit_code) = tokio::select! {
             // No shutdown: the proxy server task has already torn itself down.

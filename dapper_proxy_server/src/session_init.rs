@@ -18,6 +18,9 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -331,6 +334,9 @@ pub struct SessionInitializer {
     /// The token that lets a control-plane call skip `policy`, reported with
     /// it in this proxy's control plane's `DAPPER_READY`.
     override_token: Option<OverrideToken>,
+    /// Set to `true` only when `handshake()` itself returns `Err`, never for
+    /// post-handshake receive-loop errors.
+    handshake_failed: Option<Arc<AtomicBool>>,
     /// Capabilities reported by the adapter in the `initialize` response.
     /// Captured eagerly so later steps (e.g. `set_exception_breakpoints`)
     /// can consult `exceptionBreakpointFilters` without re-issuing the
@@ -383,6 +389,7 @@ impl SessionInitializer {
             adapter_exit: None,
             policy: None,
             override_token: None,
+            handshake_failed: None,
             adapter_capabilities: None,
             child_spawn_tx: None,
             debuggee_ended: false,
@@ -411,6 +418,12 @@ impl SessionInitializer {
 
     pub fn with_event_writer(mut self, event_writer: EventWriter) -> Self {
         self.event_writer = event_writer;
+        self
+    }
+
+    /// Flag set to `true` only if the DAP initialization handshake fails.
+    pub fn with_handshake_failed(mut self, failed: Arc<AtomicBool>) -> Self {
+        self.handshake_failed = Some(failed);
         self
     }
 
@@ -863,6 +876,9 @@ impl SessionInitializer {
         info!("Starting DAP initialization sequence");
 
         if let Err(e) = self.handshake(&mut channel).await {
+            if let Some(failed) = &self.handshake_failed {
+                failed.store(true, Ordering::SeqCst);
+            }
             self.event_writer.emit(&ProgressEvent::SessionInit {
                 status: Status::Failed,
                 message: format!("{e:#}"),
@@ -4342,5 +4358,53 @@ mod tests {
             }
             other => panic!("expected Initialize, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_with_handshake_failed_flags_only_handshake_errors() {
+        let config = DebugSessionConfig::builder()
+            .spawn_config(SpawnConfig::Stdio(StdioSpawnConfig {
+                cmd: "test".to_owned(),
+                args: vec![],
+                new_session: false,
+            }))
+            .debug_request(DebugRequest::Launch(
+                serde_json::from_value(serde_json::json!({ "program": "/path/to/program" }))
+                    .unwrap(),
+            ))
+            .install_default_exception_breakpoints(false)
+            .build();
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let (server, client) = DuplexChannel::in_memory(1024);
+        drop(server);
+        let result = SessionInitializer::new(config.clone(), untracked_disconnect())
+            .with_timeout(Duration::from_secs(1))
+            .with_handshake_failed(failed.clone())
+            .run(client)
+            .await;
+        assert!(result.is_err(), "closed peer must fail the handshake");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "handshake failure must set the flag"
+        );
+
+        let succeeded_flag = Arc::new(AtomicBool::new(false));
+        let (server, client) = DuplexChannel::in_memory(1024);
+        let backend_handle = tokio::spawn(mock_backend(server));
+        let result = SessionInitializer::new(config, untracked_disconnect())
+            .with_timeout(Duration::from_secs(1))
+            .with_handshake_failed(succeeded_flag.clone())
+            .run(client)
+            .await;
+        assert!(result.is_ok(), "mock handshake should succeed: {result:?}");
+        assert!(
+            !succeeded_flag.load(Ordering::SeqCst),
+            "successful handshake must leave the flag false"
+        );
+        backend_handle
+            .await
+            .expect("backend task panicked")
+            .expect("mock backend failed");
     }
 }

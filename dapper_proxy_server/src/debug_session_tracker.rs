@@ -76,6 +76,7 @@ pub struct DebugSessionTracker {
     sessions: Option<SessionStore>,
     inner: Arc<Mutex<DebugSessionTrackerInner>>,
     disconnect: watch::Sender<SessionDisconnect>,
+    started_at: std::time::SystemTime,
 }
 
 /// Whether any client has sent the adapter a `disconnect` request, and
@@ -112,7 +113,13 @@ impl DebugSessionTracker {
             sessions,
             inner,
             disconnect: watch::Sender::new(SessionDisconnect::NotSent),
+            started_at: std::time::SystemTime::now(),
         }
+    }
+
+    /// When the debug session began.
+    pub fn started_at(&self) -> std::time::SystemTime {
+        self.started_at
     }
 
     /// Follows whether a client has sent the adapter `disconnect`, and

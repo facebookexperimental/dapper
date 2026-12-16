@@ -52,6 +52,9 @@ struct Args {
     /// large for the proxy to read.
     #[arg(long)]
     evaluate_result_bytes: Option<usize>,
+    /// The source path of the one stack frame the adapter reports.
+    #[arg(long, default_value = "/fake/fake.rs")]
+    source_path: String,
 }
 
 static SEQ: AtomicI64 = AtomicI64::new(1);
@@ -274,7 +277,7 @@ async fn main() -> Result<()> {
                         "name": "fake_frame",
                         "line": 1,
                         "column": 1,
-                        "source": { "name": "fake.rs", "path": "/fake/fake.rs" },
+                        "source": { "name": "fake.rs", "path": args.source_path },
                     }],
                     "totalFrames": 1,
                 });

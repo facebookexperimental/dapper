@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -634,13 +635,32 @@ pub async fn run_debug_command_with_env(
     debug_command_output(&dapper_executable()?, scope_id, envs, args).await
 }
 
+/// Run `dapper <subcommand> <args>` with `envs` set for this one command.
+pub async fn run_dapper_command_with_env(
+    subcommand: &str,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> Result<DebugCliOutput> {
+    command_output(&dapper_executable()?, subcommand, None, envs, args).await
+}
+
 async fn debug_command_output(
     dapper: &DapperExecutable,
     scope_id: Option<ScopeId>,
     envs: &[(&str, &str)],
     args: &[&str],
 ) -> Result<DebugCliOutput> {
-    let mut command = TokioCommand::from(dapper_command(dapper, "debug"));
+    command_output(dapper, "debug", scope_id, envs, args).await
+}
+
+async fn command_output(
+    dapper: &DapperExecutable,
+    subcommand: &str,
+    scope_id: Option<ScopeId>,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> Result<DebugCliOutput> {
+    let mut command = TokioCommand::from(dapper_command(dapper, subcommand));
     if let Some(scope) = scope_id {
         command.arg("--scope-id").arg(scope.as_str());
     }
@@ -652,11 +672,11 @@ async fn debug_command_output(
         .await
         .with_context(|| {
             format!(
-                "`dapper debug {}` did not finish within {DEBUG_COMMAND_TIMEOUT:?}",
+                "`dapper {subcommand} {}` did not finish within {DEBUG_COMMAND_TIMEOUT:?}",
                 args.join(" ")
             )
         })?
-        .context("failed to run Dapper debug command")?;
+        .with_context(|| format!("failed to run `dapper {subcommand}`"))?;
 
     Ok(DebugCliOutput {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -704,6 +724,32 @@ pub async fn spawn_proxy_from_config_with_binary(
         .context("failed to spawn Dapper proxy")?;
 
     Ok((child, config_file, adapter_log))
+}
+
+/// [`spawn_proxy_from_config`] with `env` added to the proxy's environment and
+/// its stderr piped, for tests that read what it complains about.
+pub async fn spawn_proxy_from_config_with_env(
+    config: &DebugSessionConfig,
+    scope_id: &ScopeId,
+    env: &[(&str, &OsStr)],
+) -> Result<(Child, NamedTempFile)> {
+    let mut config_file = NamedTempFile::new()?;
+    serde_json::to_writer(&mut config_file, config)?;
+    config_file.flush()?;
+
+    let child = TokioCommand::from(dapper_command(&dapper_executable()?, "proxy"))
+        .arg("--scope-id")
+        .arg(scope_id.as_str())
+        .arg("from-config")
+        .arg(config_file.path())
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn Dapper proxy")?;
+
+    Ok((child, config_file))
 }
 
 pub(crate) fn dapper_executable() -> Result<DapperExecutable> {

@@ -13,6 +13,7 @@ use dapper_access::OverrideToken;
 use dapper_config::DapperConfig;
 use dapper_config::OutputFormat;
 use dapper_control_api::BreakpointArg;
+use dapper_control_api::CallInfo;
 use dapper_control_api::ControlPlaneResult;
 use dapper_control_api::DapperControlPlane;
 use dapper_control_api::RenderedResponse;
@@ -258,10 +259,10 @@ pub struct Debug {
 }
 
 impl Debug {
-    pub async fn run(self, config: DapperConfig) -> anyhow::Result<()> {
+    pub async fn run(self, config: DapperConfig, call_info: CallInfo) -> anyhow::Result<()> {
         let store = SessionStore::default_location()?;
         let target = self.target.resolve();
-        let client = target.client(&store)?;
+        let client = target.client(&store)?.with_call_info(call_info);
         let client = match OverrideToken::from_env()
             .with_context(|| format!("{} is not an override token", OverrideToken::ENV_VAR))?
         {

@@ -39,7 +39,13 @@ async fn main() -> Result<()> {
 
     let exit_code = cli
         .command
-        .run(&session_id, config, reason.as_deref(), reentry)
+        .run(
+            &session_id,
+            config,
+            reason.as_deref(),
+            cli.caller_to_log.as_deref(),
+            reentry,
+        )
         .await?;
 
     // stdin is blocking, so we need to exit explicitly

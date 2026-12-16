@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::sync::RwLockReadGuard;
@@ -16,6 +17,7 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use dapper_config::DapperConfig;
 use dapper_config::OutputFormat;
+use dapper_control_api::CallInfo;
 use dapper_control_api::ControlPlaneResult;
 use dapper_control_api::DapperControlPlane;
 use dapper_control_api::DapperControlPlaneClient;
@@ -135,6 +137,9 @@ pub struct McpHandler {
     /// that when the caller omits `session_id` we fall back to *their* session
     /// rather than an arbitrary active session.
     last_session_id: Arc<Mutex<Option<SessionId>>>,
+    /// MCP peer's `client_info.name`, captured from `call_tool` and forwarded
+    /// on control-plane gRPC calls.
+    peer_name: Arc<OnceLock<String>>,
 }
 
 /// Shorthand for a successful text tool result.
@@ -245,6 +250,14 @@ impl McpHandler {
             config: env.config,
             cached_client: Arc::new(RwLock::new(None)),
             last_session_id: Arc::new(Mutex::new(None)),
+            peer_name: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn call_info(&self, reason: Option<String>) -> CallInfo {
+        CallInfo {
+            caller: self.peer_name.get().cloned(),
+            reason,
         }
     }
 
@@ -474,6 +487,17 @@ impl McpHandler {
             .map_err(|e| self.err(format!("Error connecting to session: {:#}", e)))
     }
 
+    /// Resolve the session client and attach this tool call's caller and
+    /// reason metadata while reusing the cached gRPC connection.
+    fn client_for(
+        &self,
+        session_id: Option<&SessionId>,
+        reason: Option<String>,
+    ) -> Result<DapperControlPlaneClient, CallToolResult> {
+        self.get_client_or_error(session_id)
+            .map(|client| client.with_call_info(self.call_info(reason)))
+    }
+
     /// Bound an already-rendered DAP payload, spilling oversized text to a
     /// temp file off the async runtime.
     async fn bounded_dap_text(text: String) -> String {
@@ -512,10 +536,11 @@ impl McpHandler {
     async fn run_rendered<T: std::fmt::Display + serde::Serialize>(
         &self,
         session_id: Option<&SessionId>,
+        reason: Option<String>,
         err_ctx: &str,
-        f: impl AsyncFnOnce(Arc<DapperControlPlaneClient>) -> anyhow::Result<ControlPlaneResult<T>>,
+        f: impl AsyncFnOnce(DapperControlPlaneClient) -> anyhow::Result<ControlPlaneResult<T>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let client = match self.get_client_or_error(session_id) {
+        let client = match self.client_for(session_id, reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -532,8 +557,10 @@ impl McpHandler {
         &self,
         request: Parameters<SessionTargeted<EmptyParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let Parameters(SessionTargeted { session_id, .. }) = request;
-        let client = match self.get_client_or_error(session_id.as_ref()) {
+        let Parameters(SessionTargeted {
+            session_id, reason, ..
+        }) = request;
+        let client = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -556,10 +583,15 @@ impl McpHandler {
         &self,
         request: Parameters<SessionTargeted<EmptyParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let Parameters(SessionTargeted { session_id, .. }) = request;
-        self.run_rendered(session_id.as_ref(), "Error getting threads", async |c| {
-            c.threads(self.expansion).await
-        })
+        let Parameters(SessionTargeted {
+            session_id, reason, ..
+        }) = request;
+        self.run_rendered(
+            session_id.as_ref(),
+            reason,
+            "Error getting threads",
+            async |c| c.threads(self.expansion).await,
+        )
         .await
     }
 
@@ -572,16 +604,17 @@ impl McpHandler {
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 NavigateRequest {
                     thread_id,
                     navigation_type,
                     single_thread,
                 },
-            ..
         }) = request;
         self.run_rendered(
             session_id.as_ref(),
+            reason,
             &format!("Error executing navigate {} command", navigation_type),
             async |c| {
                 let result = c.navigate(navigation_type, thread_id, single_thread).await;
@@ -603,16 +636,17 @@ impl McpHandler {
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 StackTraceRequest {
                     thread_id,
                     start_frame,
                     levels,
                 },
-            ..
         }) = request;
         self.run_rendered(
             session_id.as_ref(),
+            reason,
             "Error getting stack trace",
             async |c| {
                 c.stack_trace(thread_id, start_frame, levels, self.expansion)
@@ -631,12 +665,15 @@ impl McpHandler {
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner: FrameIdRequest { frame_id },
-            ..
         }) = request;
-        self.run_rendered(session_id.as_ref(), "Error getting scopes", async |c| {
-            c.scopes(frame_id, self.expansion).await
-        })
+        self.run_rendered(
+            session_id.as_ref(),
+            reason,
+            "Error getting scopes",
+            async |c| c.scopes(frame_id, self.expansion).await,
+        )
         .await
     }
 
@@ -649,14 +686,17 @@ impl McpHandler {
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner: VariablesReferenceRequest {
                 variables_reference,
             },
-            ..
         }) = request;
-        self.run_rendered(session_id.as_ref(), "Error getting variables", async |c| {
-            c.variables(variables_reference).await
-        })
+        self.run_rendered(
+            session_id.as_ref(),
+            reason,
+            "Error getting variables",
+            async |c| c.variables(variables_reference).await,
+        )
         .await
     }
 
@@ -669,17 +709,20 @@ impl McpHandler {
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 SetVariableRequest {
                     variables_reference,
                     name,
                     value,
                 },
-            ..
         }) = request;
-        self.run_rendered(session_id.as_ref(), "Error setting variable", async |c| {
-            c.set_variable(variables_reference, &name, &value).await
-        })
+        self.run_rendered(
+            session_id.as_ref(),
+            reason,
+            "Error setting variable",
+            async |c| c.set_variable(variables_reference, &name, &value).await,
+        )
         .await
     }
 
@@ -703,22 +746,27 @@ Example:
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 SetBreakpointsRequest {
                     source_path,
                     breakpoints,
                     clear_existing,
                 },
-            ..
         }) = request;
         let breakpoint_specs: Vec<SourceBreakpoint> = breakpoints
             .into_iter()
             .map(SourceBreakpoint::from)
             .collect();
-        self.run_rendered(session_id.as_ref(), "Error setting breakpoint", async |c| {
-            c.set_breakpoints(&source_path, clear_existing, &breakpoint_specs)
-                .await
-        })
+        self.run_rendered(
+            session_id.as_ref(),
+            reason,
+            "Error setting breakpoint",
+            async |c| {
+                c.set_breakpoints(&source_path, clear_existing, &breakpoint_specs)
+                    .await
+            },
+        )
         .await
     }
 
@@ -744,12 +792,12 @@ Example:
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 SetExceptionBreakpointsRequest {
                     filters,
                     clear_existing,
                 },
-            ..
         }) = request;
 
         // Strict empty-input validation (per design): empty + !clear is a
@@ -770,6 +818,7 @@ Example:
 
         self.run_rendered(
             session_id.as_ref(),
+            reason,
             "Error setting exception breakpoints",
             async |c| c.set_exception_breakpoints(&filters, clear_existing).await,
         )
@@ -785,15 +834,16 @@ Example:
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 EvaluateRequest {
                     expression,
                     frame_id,
                 },
-            ..
         }) = request;
         self.run_rendered(
             session_id.as_ref(),
+            reason,
             "Error evaluating expression",
             async |c| {
                 Ok(ControlPlaneResult {
@@ -814,12 +864,14 @@ Example:
         &self,
         request: Parameters<SessionTargeted<EmptyParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let Parameters(SessionTargeted { session_id, .. }) = request;
+        let Parameters(SessionTargeted {
+            session_id, reason, ..
+        }) = request;
         let client = match self.get_client_or_error(session_id.as_ref()) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
-        match client.stop().await {
+        match client.with_call_info(self.call_info(reason)).stop().await {
             Ok(()) => {}
             Err(e) if is_transport_disconnect(&e) => {
                 // Pre-drain proxies exit right after receiving `stop`, closing
@@ -895,9 +947,12 @@ Example:
         &self,
         request: Parameters<SessionTargeted<EmptyParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let Parameters(SessionTargeted { session_id, .. }) = request;
+        let Parameters(SessionTargeted {
+            session_id, reason, ..
+        }) = request;
         self.run_rendered(
             session_id.as_ref(),
+            reason,
             "Error querying capabilities",
             async |c| c.capabilities().await,
         )
@@ -969,6 +1024,7 @@ Response is JSON from the debug adapter."#
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 RawDapRequestParams {
                     command,
@@ -976,9 +1032,8 @@ Response is JSON from the debug adapter."#
                     wait_for_event,
                     timeout_seconds,
                 },
-            ..
         }) = request;
-        let client = match self.get_client_or_error(session_id.as_ref()) {
+        let client = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1022,20 +1077,20 @@ Response is JSON from the debug adapter."#
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 ReadMemoryRequest {
                     memory_reference,
                     count,
                     offset,
                 },
-            ..
         }) = request;
         let count = match ReadByteCount::try_new(count) {
             Ok(count) => count,
             Err(e) => return Ok(self.err(format!("{e:#}"))),
         };
 
-        let client = match self.get_client_or_error(session_id.as_ref()) {
+        let client = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1076,13 +1131,13 @@ Response is JSON from the debug adapter."#
     ) -> Result<CallToolResult, ErrorData> {
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner:
                 WriteMemoryRequest {
                     memory_reference,
                     data,
                     offset,
                 },
-            ..
         }) = request;
         // Convert user-provided hex string to base64 for DAP protocol
         let raw_bytes = match hex_string_to_bytes(&data) {
@@ -1092,7 +1147,7 @@ Response is JSON from the debug adapter."#
             }
         };
 
-        let client = match self.get_client_or_error(session_id.as_ref()) {
+        let client = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1140,10 +1195,10 @@ Response is JSON from the debug adapter."#
 
         let Parameters(SessionTargeted {
             session_id,
+            reason,
             inner: req,
-            ..
         }) = request;
-        let client = match self.get_client_or_error(session_id.as_ref()) {
+        let client = match self.client_for(session_id.as_ref(), reason) {
             Ok(c) => c,
             Err(e) => return Ok(e),
         };
@@ -1243,6 +1298,9 @@ impl ServerHandler for McpHandler {
             .map(|info| info.client_info.name.to_string())
             .unwrap_or_default();
 
+        if !mcp_client_name.is_empty() {
+            let _ = self.peer_name.set(mcp_client_name.clone());
+        }
         let tcc = ToolCallContext::new(self, request, context);
         let span = tool_call_span();
         let started = Instant::now();

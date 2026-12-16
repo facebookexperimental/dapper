@@ -6,6 +6,7 @@
 use clap::Parser;
 use clap::Subcommand;
 use dapper_config::DapperConfig;
+use dapper_control_api::CallInfo;
 use dapper_session::SessionId;
 use dapper_tracing::normalize_reason;
 
@@ -98,13 +99,18 @@ impl Commands {
         session_id: &SessionId,
         config: DapperConfig,
         reason: Option<&str>,
+        caller: Option<&str>,
         reentry: Reentry,
     ) -> anyhow::Result<i32> {
         tracing::info!("Dapper session: {}", session_id);
         log_reason(reason);
 
+        let call_info = CallInfo {
+            caller: caller.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+        };
         let result = match self {
-            Commands::Debug(cmd) => cmd.run(config).await.map(|()| 0),
+            Commands::Debug(cmd) => cmd.run(config, call_info).await.map(|()| 0),
             Commands::Proxy(cmd) => cmd.run(session_id, config, reentry).await,
             Commands::Mcp(cmd) => cmd.run(config).await.map(|()| 0),
             Commands::Help { .. } => {
@@ -211,6 +217,7 @@ pub(crate) mod tests {
                         &SessionId::generate(),
                         DapperConfig::default(),
                         Some("check the reason reaches the logs"),
+                        None,
                         Reentry::Standalone,
                     )
                     .await;

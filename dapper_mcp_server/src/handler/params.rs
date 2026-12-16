@@ -26,13 +26,7 @@ pub struct SessionTargeted<T> {
     #[serde(default)]
     #[schemars(schema_with = "optional_schema::<String>")]
     pub(super) session_id: Option<SessionId>,
-    /// One line on what this call is trying to learn or change, e.g. "check whether the retry counter was ever reset". Recorded in Dapper's telemetry.
-    #[expect(
-        dead_code,
-        reason = "deserialized only so the field appears in the tool's JSON schema; \
-                  the value is read from the raw request arguments in `call_tool`, \
-                  before typed dispatch"
-    )]
+    /// One line on what this call is trying to learn or change, e.g. "check whether the retry counter was ever reset". Recorded in Dapper's telemetry and forwarded as gRPC call metadata.
     #[serde(default, deserialize_with = "deserialize_lenient_reason")]
     #[schemars(schema_with = "optional_schema::<String>")]
     pub(super) reason: Option<String>,

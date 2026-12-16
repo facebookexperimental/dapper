@@ -716,34 +716,45 @@ pub fn is_transport_disconnect(err: &anyhow::Error) -> bool {
 const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 type GrpcClient = dapper_control_plane_client::DapperControlPlaneClient<
-    InterceptedService<Channel, OverrideTokenInterceptor>,
+    InterceptedService<Channel, CallMetadataInterceptor>,
 >;
 
-fn control_plane_client(channel: Channel, interceptor: OverrideTokenInterceptor) -> GrpcClient {
+fn control_plane_client(channel: Channel, interceptor: CallMetadataInterceptor) -> GrpcClient {
     dapper_control_plane_client::DapperControlPlaneClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
 }
 
-/// Attaches a client's override token, when it has one, to every call.
+/// Attaches a client's override token and [`CallInfo`](crate::CallInfo) to
+/// every call.
 #[derive(Clone, Default)]
-struct OverrideTokenInterceptor(Option<MetadataValue<Ascii>>);
+struct CallMetadataInterceptor {
+    override_token: Option<MetadataValue<Ascii>>,
+    call_info: crate::CallInfo,
+}
 
-impl OverrideTokenInterceptor {
-    fn carrying(token: &OverrideToken) -> Self {
+impl CallMetadataInterceptor {
+    fn with_override_token(mut self, token: &OverrideToken) -> Self {
         let mut value = MetadataValue::try_from(token.expose())
             .expect("an override token should be visible ASCII, which metadata accepts");
         value.set_sensitive(true);
-        Self(Some(value))
+        self.override_token = Some(value);
+        self
+    }
+
+    fn with_call_info(mut self, call_info: crate::CallInfo) -> Self {
+        self.call_info = call_info;
+        self
     }
 }
 
-impl Interceptor for OverrideTokenInterceptor {
+impl Interceptor for CallMetadataInterceptor {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        if let Some(token) = &self.0 {
+        if let Some(token) = &self.override_token {
             request
                 .metadata_mut()
                 .insert(OVERRIDE_TOKEN_KEY, token.clone());
         }
+        self.call_info.attach(request.metadata_mut());
         Ok(request)
     }
 }
@@ -924,11 +935,12 @@ enum ClientTarget {
     },
 }
 
+#[derive(Clone)]
 pub struct DapperControlPlaneClient {
     target: ClientTarget,
     /// Cached gRPC channel for connection reuse. Invalidated when port changes.
     cached_connection: Arc<Mutex<Option<CachedConnection>>>,
-    interceptor: OverrideTokenInterceptor,
+    interceptor: CallMetadataInterceptor,
 }
 
 /// Connection timeout for control-plane gRPC endpoints.
@@ -950,7 +962,7 @@ impl DapperControlPlaneClient {
         Self {
             target,
             cached_connection: Arc::new(Mutex::new(None)),
-            interceptor: OverrideTokenInterceptor::default(),
+            interceptor: CallMetadataInterceptor::default(),
         }
     }
 
@@ -958,8 +970,18 @@ impl DapperControlPlaneClient {
     /// policy does not apply to it.
     pub fn with_override_token(self, token: &OverrideToken) -> Self {
         Self {
-            interceptor: OverrideTokenInterceptor::carrying(token),
+            interceptor: self.interceptor.with_override_token(token),
             ..self
+        }
+    }
+
+    /// A handle sharing this client's cached connection whose calls carry
+    /// `info` in gRPC metadata.
+    pub fn with_call_info(&self, info: crate::CallInfo) -> Self {
+        Self {
+            target: self.target.clone(),
+            cached_connection: Arc::clone(&self.cached_connection),
+            interceptor: self.interceptor.clone().with_call_info(info),
         }
     }
 
@@ -1763,7 +1785,7 @@ mod tests {
         ))?
         .connect_lazy();
 
-        let answer = control_plane_client(channel, OverrideTokenInterceptor::default())
+        let answer = control_plane_client(channel, CallMetadataInterceptor::default())
             .eval_repl(EvalRequest {
                 command: "step".to_owned(),
                 frame_id: None,
@@ -3084,5 +3106,138 @@ mod tests {
             !msg.contains("Multiple active debug sessions"),
             "should not fall through to ambiguity; got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn client_with_call_info_sends_metadata_headers_over_grpc() -> anyhow::Result<()> {
+        struct CaptureMetadata {
+            captured: Arc<Mutex<Option<(crate::CallInfo, bool)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl dapper_control_plane_server::DapperControlPlane for CaptureMetadata {
+            async fn eval_repl(
+                &self,
+                request: Request<EvalRequest>,
+            ) -> Result<Response<EvalResponse>, Status> {
+                let info = crate::CallInfo::from_metadata(request.metadata());
+                let has_token = request.metadata().get(OVERRIDE_TOKEN_KEY).is_some();
+                *self.captured.lock().unwrap() = Some((info, has_token));
+                Ok(Response::new(EvalResponse {
+                    response: "ok".to_owned(),
+                }))
+            }
+            async fn stop(
+                &self,
+                _: Request<StopRequest>,
+            ) -> Result<Response<StopResponse>, Status> {
+                unimplemented!()
+            }
+            async fn threads(
+                &self,
+                _: Request<ThreadsRequest>,
+            ) -> Result<Response<ThreadsResponse>, Status> {
+                unimplemented!()
+            }
+            async fn stack_trace(
+                &self,
+                _: Request<StackTraceRequest>,
+            ) -> Result<Response<StackTraceResponse>, Status> {
+                unimplemented!()
+            }
+            async fn scopes(
+                &self,
+                _: Request<ScopesRequest>,
+            ) -> Result<Response<ScopesResponse>, Status> {
+                unimplemented!()
+            }
+            async fn variables(
+                &self,
+                _: Request<VariablesRequest>,
+            ) -> Result<Response<VariablesResponse>, Status> {
+                unimplemented!()
+            }
+            async fn set_variable(
+                &self,
+                _: Request<SetVariableRequest>,
+            ) -> Result<Response<SetVariableResponse>, Status> {
+                unimplemented!()
+            }
+            async fn set_breakpoints(
+                &self,
+                _: Request<SetBreakpointsRequest>,
+            ) -> Result<Response<SetBreakpointsResponse>, Status> {
+                unimplemented!()
+            }
+            async fn set_exception_breakpoints(
+                &self,
+                _: Request<SetExceptionBreakpointsRequest>,
+            ) -> Result<Response<SetExceptionBreakpointsResponse>, Status> {
+                unimplemented!()
+            }
+            async fn navigate(
+                &self,
+                _: Request<NavigateRequest>,
+            ) -> Result<Response<NavigateResponse>, Status> {
+                unimplemented!()
+            }
+            async fn send_dap_request(
+                &self,
+                _: Request<RawDapRequest>,
+            ) -> Result<Response<RawDapResponse>, Status> {
+                unimplemented!()
+            }
+            async fn capabilities(
+                &self,
+                _: Request<CapabilitiesRequest>,
+            ) -> Result<Response<CapabilitiesResponse>, Status> {
+                unimplemented!()
+            }
+            async fn status(
+                &self,
+                _: Request<StatusRequest>,
+            ) -> Result<Response<StatusResponse>, Status> {
+                unimplemented!()
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = Port::try_new(listener.local_addr()?.port()).expect("non-zero port");
+        let service = dapper_control_plane_server::DapperControlPlaneServer::new(CaptureMetadata {
+            captured: captured.clone(),
+        });
+        let server_task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let token = OverrideToken::generate()?;
+        let info = crate::CallInfo {
+            caller: Some("claude-code".to_owned()),
+            reason: Some("vérifier le total / 合計確認".to_owned()),
+        };
+        let base = DapperControlPlaneClient::for_port(port).with_override_token(&token);
+        let client = base.with_call_info(info.clone());
+        let response = client
+            .eval_repl("1 + 1", None, EvaluateContext::Repl)
+            .await?;
+        assert_eq!(response, "ok");
+
+        let (received_info, has_token) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("server should have captured metadata");
+        assert_eq!(received_info, info);
+        assert!(
+            has_token,
+            "with_call_info must preserve an existing override token"
+        );
+
+        server_task.abort();
+        Ok(())
     }
 }

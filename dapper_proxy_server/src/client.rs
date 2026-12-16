@@ -243,7 +243,7 @@ impl ProxyClient {
             RequestCommand::Evaluate(_) => self.config.request.evaluate_timeout(),
             _ => self.config.request.timeout(),
         };
-        self.round_trip_within(request, timeout).await
+        self.round_trip_within(request, timeout, None).await
     }
 
     /// [`round_trip`](Self::round_trip) with an explicit bound; `None` waits
@@ -252,11 +252,18 @@ impl ProxyClient {
         &self,
         request: dap::Request,
         timeout: Option<std::time::Duration>,
+        update_lock: Option<&Mutex<()>>,
     ) -> anyhow::Result<(dap::Response, oneshot::Receiver<dap::Event>)> {
         let command = request.command_name().to_owned();
         let is_cancel = matches!(request.command, RequestCommand::Cancel(_));
         let sent_seq = std::sync::OnceLock::new();
         let exchange = async {
+            // Typed setters already hold this lock across their read/merge/write.
+            let _update = if let Some(lock) = update_lock {
+                Some(lock.lock().await)
+            } else {
+                None
+            };
             let PendingReply {
                 seq,
                 response,
@@ -858,9 +865,15 @@ impl ProxyClient {
             Self::DEFAULT_REQUEST_TIMEOUT_SECS
         });
 
-        let request = dap::Request::new(command);
-
-        let (response, stop) = self.round_trip_within(request, Some(timeout)).await?;
+        let update_lock = match command {
+            RequestCommand::SetBreakpoints(_) | RequestCommand::SetExceptionBreakpoints(_) => {
+                Some(self.breakpoint_update_lock.as_ref())
+            }
+            _ => None,
+        };
+        let (response, stop) = self
+            .round_trip_within(dap::Request::new(command), Some(timeout), update_lock)
+            .await?;
         let body = response.body;
 
         if wait_for_event {
@@ -1078,7 +1091,6 @@ pub struct PendingReply {
 #[cfg(test)]
 mod tests {
     use dapper_dap_protocol::capabilities::Capabilities;
-    use dapper_dap_protocol::data_types::Breakpoint;
     use dapper_dap_protocol::data_types::Scope;
     use dapper_dap_protocol::data_types::StackFrame;
     use dapper_dap_protocol::data_types::Thread;
@@ -1172,122 +1184,23 @@ mod tests {
         (client, rx)
     }
 
-    fn complete_set_breakpoints_request(
-        request: ProxyRequest,
-        resolved_column: Option<i64>,
-    ) -> Vec<SourceBreakpoint> {
-        let ProxyRequest {
-            request, result, ..
-        } = request;
-        let request_seq = request.seq;
-        let RequestCommand::SetBreakpoints(arguments) = request.command else {
-            panic!("expected a setBreakpoints request");
-        };
-        let specs = arguments.breakpoints.unwrap_or_default();
-        let breakpoints = specs
-            .iter()
-            .enumerate()
-            .map(|(index, breakpoint)| Breakpoint {
-                id: Some((index as i64 + 1).into()),
-                verified: true,
-                line: Some(breakpoint.line),
-                column: resolved_column.or(breakpoint.column),
-                ..Default::default()
-            })
-            .collect();
-
-        result
-            .send(answered(
-                request_seq,
-                ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
-                    breakpoints,
-                    ..Default::default()
-                }),
-            ))
-            .expect("client should wait for the response");
-        specs
-    }
-
-    fn spawn_set_breakpoints_mock_with_resolved_columns(
-        mut rx: mpsc::UnboundedReceiver<ProxyRequest>,
-        resolved_columns: Vec<Option<i64>>,
-    ) {
-        tokio::spawn(async move {
-            for resolved_column in resolved_columns {
-                let request = rx.recv().await.expect("expected a proxy request");
-                complete_set_breakpoints_request(request, resolved_column);
-            }
-        });
-    }
-
-    async fn assert_requested_breakpoint_survives_resolution(
-        requested_column: Option<i64>,
-        resolved_column: i64,
-    ) {
+    #[tokio::test(start_paused = true)]
+    async fn raw_breakpoint_timeout_includes_waiting_for_a_typed_update() {
         let (client, rx) = make_client_with_caps(None);
-        spawn_set_breakpoints_mock_with_resolved_columns(
-            rx,
-            vec![Some(resolved_column), Some(resolved_column)],
+        let _guard = client.breakpoint_update_lock.lock().await;
+        let raw = RequestCommand::from_raw(
+            "setExceptionBreakpoints",
+            Some(serde_json::json!({"filters": []})),
         );
-        let requested = SourceBreakpoint {
-            line: 10,
-            column: requested_column,
-            ..Default::default()
-        };
-
-        let first = client
-            .set_breakpoints("/test.rs", false, std::slice::from_ref(&requested))
-            .await
-            .expect("setting the initial breakpoint should succeed");
-        assert_eq!(first.breakpoints.len(), 1);
-        assert_eq!(first.breakpoints[0].column, Some(resolved_column));
-
-        let second = client
-            .set_breakpoints("/test.rs", false, std::slice::from_ref(&requested))
-            .await
-            .expect("setting the same breakpoint again should succeed");
-        assert_eq!(second.breakpoints.len(), 1);
-        assert_eq!(second.breakpoints[0].column, Some(resolved_column));
-        assert_eq!(SourceBreakpoint::from(&second.breakpoints[0]), requested);
-    }
-
-    #[tokio::test]
-    async fn set_breakpoints_preserves_line_only_identity_after_resolution() {
-        assert_requested_breakpoint_survives_resolution(None, 2).await;
-    }
-
-    #[tokio::test]
-    async fn set_breakpoints_preserves_explicit_column_identity_after_resolution() {
-        assert_requested_breakpoint_survives_resolution(Some(3), 4).await;
-    }
-
-    #[tokio::test]
-    async fn concurrent_set_breakpoints_on_one_file_keep_both_lines() {
-        let (client, rx) = make_client_with_caps(None);
-        spawn_set_breakpoints_mock_with_resolved_columns(rx, vec![None, None]);
-        let first = [SourceBreakpoint {
-            line: 10,
-            ..Default::default()
-        }];
-        let second = [SourceBreakpoint {
-            line: 20,
-            ..Default::default()
-        }];
-
-        let (first_result, second_result) = tokio::join!(
-            client.set_breakpoints("/test.rs", false, &first),
-            client.set_breakpoints("/test.rs", false, &second),
-        );
-        first_result.expect("the first append should succeed");
-        second_result.expect("the second append should succeed");
-
-        let lines: Vec<i64> = client
-            .debug_session_tracker()
-            .get_breakpoints("/test.rs")
-            .iter()
-            .map(|bp| bp.line)
-            .collect();
-        assert_eq!(lines, [10, 20]);
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.send_raw_dap_request(raw, false, 1),
+        )
+        .await
+        .expect("the raw timeout must bound the lock wait")
+        .unwrap_err();
+        assert_eq!(cancel_outcome(&error), TimeoutCancel::NotSent);
+        assert!(rx.is_empty());
     }
 
     fn entry(filter: &str, condition: Option<&str>) -> ExceptionFilterEntry {

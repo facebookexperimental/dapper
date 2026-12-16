@@ -718,6 +718,7 @@ mod tests {
     use dapper_dap_protocol::capabilities::Capabilities;
     use dapper_dap_protocol::data_types::Breakpoint;
     use dapper_dap_protocol::data_types::BreakpointId;
+    use dapper_dap_protocol::data_types::SourceBreakpoint;
     use dapper_dap_protocol::data_types::Thread;
     use dapper_dap_protocol::data_types::ThreadId;
     use dapper_dap_protocol::enums::BreakpointEventReason;
@@ -740,6 +741,7 @@ mod tests {
     use dapper_dap_protocol::responses::ContinueResponseBody;
     use dapper_dap_protocol::responses::EvaluateResponseBody;
     use dapper_dap_protocol::responses::ResponseBody;
+    use dapper_dap_protocol::responses::SetBreakpointsResponseBody;
     use dapper_dap_protocol::responses::ThreadsResponseBody;
     use dapper_session::NavigateResult;
     use dapper_session::NavigationType;
@@ -2027,6 +2029,81 @@ mod tests {
             }
             other => panic!("Expected Event, got {:?}", other.message_type()),
         }
+    }
+
+    fn spec(line: i64) -> SourceBreakpoint {
+        SourceBreakpoint {
+            line,
+            ..Default::default()
+        }
+    }
+
+    impl TestProxy {
+        async fn accept_breakpoints(&mut self) -> Vec<SourceBreakpoint> {
+            let request = self.expect_backend_request().await;
+            let RequestCommand::SetBreakpoints(args) = request.command else {
+                panic!("expected setBreakpoints");
+            };
+            let specs = args.breakpoints.unwrap();
+            let breakpoints = specs
+                .iter()
+                .map(|bp| Breakpoint {
+                    id: Some(BreakpointId(bp.line)),
+                    verified: true,
+                    column: Some(4),
+                    ..Default::default()
+                })
+                .collect();
+            self.mock_backend
+                .send(ok_response(
+                    request.seq,
+                    ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
+                        breakpoints,
+                        ..Default::default()
+                    }),
+                ))
+                .await
+                .unwrap();
+            specs
+        }
+    }
+
+    #[tokio::test]
+    async fn set_breakpoints_preserves_requested_column_after_resolution() {
+        for column in [None, Some(3)] {
+            let mut tp = TestProxy::new();
+            let client = tp.proxy_client.clone();
+            let requested = [SourceBreakpoint { column, ..spec(10) }];
+            for _ in 0..2 {
+                let (result, sent) = tokio::join!(
+                    client.set_breakpoints("/test.rs", false, &requested),
+                    tp.accept_breakpoints(),
+                );
+                assert_eq!(sent, requested);
+                let result = result.unwrap();
+                assert_eq!(result.breakpoints.len(), 1);
+                assert_eq!(result.breakpoints[0].column, Some(4));
+                assert_eq!(SourceBreakpoint::from(&result.breakpoints[0]), requested[0]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_set_breakpoints_on_one_file_keep_both_lines() {
+        let mut tp = TestProxy::new();
+        let client = tp.proxy_client.clone();
+        let first = [spec(10)];
+        let second = [spec(20)];
+        let (a, b, ()) = tokio::join!(
+            client.set_breakpoints("/test.rs", false, &first),
+            client.set_breakpoints("/test.rs", false, &second),
+            async {
+                tp.accept_breakpoints().await;
+                assert_eq!(tp.accept_breakpoints().await, [spec(10), spec(20)]);
+            }
+        );
+        a.unwrap();
+        b.unwrap();
     }
 
     #[tokio::test]

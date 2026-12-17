@@ -35,6 +35,7 @@ use crate::client::EventChannel;
 use crate::client::PendingReply;
 use crate::client::ProxyClient;
 use crate::client::ProxyRequest;
+use crate::debug_session_tracker::BreakpointDiff;
 use crate::debug_session_tracker::ClientType;
 use crate::debug_session_tracker::DebugSessionTracker;
 use crate::session_stamp;
@@ -195,7 +196,7 @@ impl PendingReplies {
         )
         .then(|| self.locked());
         if source == MessageSource::Backend {
-            tracker.track_execution_event_from_backend(event);
+            tracker.track_event_from_backend(event);
         }
         stops
             .as_mut()
@@ -203,12 +204,19 @@ impl PendingReplies {
             .unwrap_or_default()
     }
 
-    fn route(&self, message: &Message, tracker: &DebugSessionTracker, source: MessageSource) {
+    fn route(
+        &self,
+        message: &Message,
+        tracker: &DebugSessionTracker,
+        source: MessageSource,
+    ) -> Option<(String, BreakpointDiff)> {
         match message {
             Message::Response(response) => {
-                if source == MessageSource::Backend {
-                    tracker.track_execution_response_from_backend(response);
-                }
+                let changes = if source == MessageSource::Backend {
+                    tracker.track_response_from_backend(response)
+                } else {
+                    None
+                };
                 let waiter = self
                     .locked()
                     .responses
@@ -216,13 +224,15 @@ impl PendingReplies {
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(response.clone());
                 }
+                changes
             }
             Message::Event(event) => {
                 for waiter in self.track_event(tracker, event, source) {
                     let _ = waiter.send(event.clone());
                 }
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 }
@@ -280,10 +290,7 @@ type SharedBackendWriter = Arc<tokio::sync::Mutex<WriteChannel>>;
 
 /// Where a message passing through the proxy originated.
 ///
-/// `EventChannel` messages are synthesized by this proxy (control-plane status,
-/// breakpoint notifications) and injected into the stream. They are derived
-/// from tracker state rather than reported by the adapter, so they must not
-/// feed back into it.
+/// Proxy-generated events must not feed back into the tracker.
 #[derive(strum::Display, Clone, Copy, PartialEq, Eq, Debug)]
 enum MessageSource {
     MainClient,
@@ -562,7 +569,17 @@ impl ProxyServer {
 
             tracing::trace!(target: "dap", source = %source, message = ?message);
 
-            pending_replies.route(&message, &debug_session_tracker, source);
+            if let Some((path, diff)) =
+                pending_replies.route(&message, &debug_session_tracker, source)
+            {
+                // A subsequent adapter event may already remove one of these breakpoints.
+                for mut event in diff.events(&path) {
+                    event.seq = Seq(event_seq_counter);
+                    event_seq_counter += 1;
+                    main_client.send(event.into()).await?;
+                }
+                continue;
+            }
 
             // Assign sequence numbers for main client display
             let next_seq = Seq(event_seq_counter);
@@ -620,9 +637,6 @@ impl ProxyServer {
         session_stamp: Option<SessionId>,
     ) -> anyhow::Result<()> {
         while let Some(message) = main_client.recv().await? {
-            // Track messages from the client
-            debug_session_tracker.track_message_from_client(&message, ClientType::Main);
-
             let client_seq = ClientSeq(message.seq());
 
             match message {
@@ -647,6 +661,7 @@ impl ProxyServer {
                     remapper.map(client_seq, BackendSeq(seq));
                     debug_session_tracker.track_execution_request_to_backend(&request);
                     let mut msg: Message = request.into();
+                    debug_session_tracker.track_message_from_client(&msg, ClientType::Main);
                     session_stamp::stamp(&mut msg, session_stamp.as_ref());
                     tracing::trace!(target: "dap", source = %MessageSource::MainClient, message = ?msg);
                     writer.send(msg).await?;
@@ -718,6 +733,8 @@ mod tests {
     use dapper_dap_protocol::capabilities::Capabilities;
     use dapper_dap_protocol::data_types::Breakpoint;
     use dapper_dap_protocol::data_types::BreakpointId;
+    use dapper_dap_protocol::data_types::ExceptionBreakpointsFilter;
+    use dapper_dap_protocol::data_types::Source;
     use dapper_dap_protocol::data_types::SourceBreakpoint;
     use dapper_dap_protocol::data_types::Thread;
     use dapper_dap_protocol::data_types::ThreadId;
@@ -2038,6 +2055,16 @@ mod tests {
         }
     }
 
+    fn raw_breakpoint(breakpoint: &SourceBreakpoint, reference: i64) -> RequestCommand {
+        RequestCommand::from_raw(
+            "setBreakpoints",
+            Some(serde_json::json!({
+                "source": {"path": "/test.rs", "sourceReference": reference},
+                "breakpoints": [breakpoint]
+            })),
+        )
+    }
+
     impl TestProxy {
         async fn accept_breakpoints(&mut self) -> Vec<SourceBreakpoint> {
             let request = self.expect_backend_request().await;
@@ -2065,6 +2092,46 @@ mod tests {
                 .await
                 .unwrap();
             specs
+        }
+
+        async fn append(&mut self, line: i64, expected: &[SourceBreakpoint]) {
+            let client = self.proxy_client.clone();
+            let specs = [spec(line)];
+            let (result, sent) = tokio::join!(
+                client.set_breakpoints("/test.rs", false, &specs),
+                self.accept_breakpoints(),
+            );
+            assert_eq!(sent, expected);
+            let result = result.unwrap();
+            assert_eq!(
+                (result.new_count, result.existing_count),
+                (1, expected.len() - 1)
+            );
+        }
+
+        async fn breakpoint_events(&mut self) -> Vec<(BreakpointEventReason, Option<i64>)> {
+            self.mock_backend.send(make_stopped_event()).await.unwrap();
+            let mut events = Vec::new();
+            loop {
+                let Message::Event(event) = self.main_client.recv().await.unwrap().unwrap() else {
+                    panic!("expected an event");
+                };
+                match event.event {
+                    EventKind::Breakpoint(bp) => events.push((bp.reason, bp.breakpoint.line)),
+                    EventKind::Stopped(_) => return events,
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        }
+
+        async fn replace_raw(&mut self, replacement: &SourceBreakpoint, reference: i64) {
+            let client = self.proxy_client.clone();
+            let (result, sent) = tokio::join!(
+                client.send_raw_dap_request(raw_breakpoint(replacement, reference), false, 5),
+                self.accept_breakpoints(),
+            );
+            result.unwrap();
+            assert_eq!(sent, std::slice::from_ref(replacement));
         }
     }
 
@@ -2104,6 +2171,236 @@ mod tests {
         );
         a.unwrap();
         b.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_breakpoints_replace_the_baseline_for_typed_appends() {
+        let mut tp = TestProxy::new();
+        tp.append(10, &[spec(10)]).await;
+        let replacement = SourceBreakpoint {
+            condition: Some("x > 0".into()),
+            ..spec(20)
+        };
+        tp.replace_raw(&replacement, 0).await;
+        tp.append(30, &[replacement, spec(30)]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raw_exception_filters_are_visible_before_the_stop_event() {
+        let mut tp = TestProxy::new();
+        let client = tp.proxy_client.clone();
+        let raw = RequestCommand::from_raw(
+            "setExceptionBreakpoints",
+            Some(serde_json::json!({
+                "filters": ["uncaught", "raised"],
+                "filterOptions": [{"filterId": "raised", "condition": "ValueError"}]
+            })),
+        );
+        let adapter = async {
+            let req = tp.expect_backend_request().await;
+            assert_eq!(req.command, raw);
+            tp.mock_backend
+                .send(ok_response(
+                    req.seq,
+                    ResponseBody::SetExceptionBreakpoints(None),
+                ))
+                .await
+                .unwrap();
+            let result = client.set_exception_breakpoints(&[], false).await.unwrap();
+            let filters: Vec<_> = result
+                .installed
+                .iter()
+                .map(|entry| (entry.filter.as_str(), entry.condition.as_deref()))
+                .collect();
+            assert_eq!(
+                filters,
+                [("raised", Some("ValueError")), ("uncaught", None)]
+            );
+            tp.mock_backend.send(make_stopped_event()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(client.send_raw_dap_request(raw.clone(), true, 5), adapter);
+        assert!(matches!(
+            result.unwrap().event,
+            Some(WaitedEvent::Received(EventKind::Stopped(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn main_and_typed_exception_replacements_commit_in_reply_order() {
+        let mut tp = TestProxy::new();
+        let client = tp.proxy_client.clone();
+        let tracker = client.debug_session_tracker();
+        let caps = Capabilities {
+            exception_breakpoint_filters: Some(vec![ExceptionBreakpointsFilter {
+                filter: "raised".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        tracker.track_message_to_client(&ok_response(Seq(0), ResponseBody::Initialize(Some(caps))));
+        let filters = ["raised".to_owned()];
+        let mut typed = pin!(client.set_exception_breakpoints(&filters, true));
+        let secondary = tokio::select! {
+            result = &mut typed => panic!("unexpected early result: {result:?}"),
+            req = tp.expect_backend_request() => req.seq,
+        };
+        let main = Request {
+            seq: secondary,
+            command: RequestCommand::from_raw(
+                "setExceptionBreakpoints",
+                Some(serde_json::json!({"filters": ["uncaught"]})),
+            ),
+        };
+        tp.main_client.send(main.into()).await.unwrap();
+        let main_seq = tp.expect_backend_request().await.seq;
+        assert_ne!(main_seq, secondary);
+        let accepted = |seq| ok_response(seq, ResponseBody::SetExceptionBreakpoints(None));
+        tp.mock_backend.send(accepted(secondary)).await.unwrap();
+        tp.mock_backend.send(make_stopped_event()).await.unwrap();
+        tp.main_client.recv().await.unwrap().unwrap();
+        assert_eq!(
+            tracker.get_installed_exception_filters()[0].filter,
+            "raised"
+        );
+        tp.mock_backend.send(accepted(main_seq)).await.unwrap();
+        let Message::Response(response) = tp.main_client.recv().await.unwrap().unwrap() else {
+            panic!("expected main response")
+        };
+        assert_eq!(response.request_seq, secondary);
+        let result = typed.await.unwrap();
+        assert_eq!((result.new_count, result.existing_count), (1, 0));
+        assert_eq!(result.installed[0].filter, "raised");
+        assert_eq!(
+            tracker.get_installed_exception_filters()[0].filter,
+            "uncaught"
+        );
+    }
+
+    #[tokio::test]
+    async fn breakpoint_removed_after_success_stays_removed() {
+        let mut tp = TestProxy::new();
+        let client = tp.proxy_client.clone();
+        let mut raw = pin!(client.send_raw_dap_request(raw_breakpoint(&spec(22), 0), false, 5));
+        tokio::select! {
+            result = &mut raw => panic!("unexpected early result: {result:?}"),
+            _ = tp.accept_breakpoints() => {}
+        }
+        tp.mock_backend
+            .send(
+                Event::new(EventKind::Breakpoint(BreakpointEventBody {
+                    reason: BreakpointEventReason::Removed,
+                    breakpoint: Breakpoint {
+                        id: Some(BreakpointId(22)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }))
+                .into(),
+            )
+            .await
+            .unwrap();
+        let events = tp.breakpoint_events().await;
+        raw.await.unwrap();
+        tp.append(30, &[spec(30)]).await;
+        assert_eq!(
+            events,
+            [
+                (BreakpointEventReason::New, Some(22)),
+                (BreakpointEventReason::Removed, None)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breakpoint_success_outlives_a_pruned_waiter() {
+        let mut tp = TestProxy::new();
+        tp.append(10, &[spec(10)]).await;
+        let err = tp
+            .proxy_client
+            .send_raw_dap_request(raw_breakpoint(&spec(23), 0), false, 1)
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::client::RequestTimedOutError>());
+        let barrier = tp
+            .proxy_client
+            .send_message(Request::new(RequestCommand::Threads))
+            .await
+            .unwrap();
+        assert_eq!(tp.accept_breakpoints().await, [spec(23)]);
+        let seq = tp.expect_backend_request().await.seq;
+        tp.mock_backend
+            .send(make_threads_response(seq))
+            .await
+            .unwrap();
+        barrier.response.await.unwrap();
+        tp.append(30, &[spec(23), spec(30)]).await;
+        assert_eq!(
+            tp.breakpoint_events().await,
+            [
+                (BreakpointEventReason::New, Some(10)),
+                (BreakpointEventReason::Removed, Some(10)),
+                (BreakpointEventReason::New, Some(23)),
+                (BreakpointEventReason::New, Some(30)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn virtual_resolution_reaches_the_ide_but_appends_use_the_disk_request() {
+        let mut tp = TestProxy::new();
+        let source = Source {
+            name: Some("generated.rs".into()),
+            source_reference: Some(42),
+            ..Default::default()
+        };
+        let request = Request::new(raw_breakpoint(&spec(10), 0));
+        let reply = tp.proxy_client.send_message(request).await.unwrap();
+        let sent = tp.expect_backend_request().await;
+        let resolved = Breakpoint {
+            id: Some(BreakpointId(10)),
+            verified: true,
+            source: Some(source),
+            line: Some(120),
+            ..Default::default()
+        };
+        let body = SetBreakpointsResponseBody {
+            breakpoints: vec![resolved.clone()],
+            ..Default::default()
+        };
+        tp.mock_backend
+            .send(ok_response(sent.seq, ResponseBody::SetBreakpoints(body)))
+            .await
+            .unwrap();
+        reply.response.await.unwrap();
+        tp.append(30, &[spec(10), spec(30)]).await;
+        tp.mock_backend.send(make_stopped_event()).await.unwrap();
+
+        for reason in [BreakpointEventReason::New, BreakpointEventReason::Removed] {
+            let Message::Event(Event {
+                event: EventKind::Breakpoint(event),
+                ..
+            }) = tp.main_client.recv().await.unwrap().unwrap()
+            else {
+                panic!("expected a breakpoint notification");
+            };
+            assert_eq!(event.reason, reason);
+            assert_eq!(event.breakpoint, resolved);
+        }
+    }
+
+    #[tokio::test]
+    async fn breakpoint_source_reference_does_not_replace_disk_state() {
+        let mut tp = TestProxy::new();
+        tp.append(10, &[spec(10)]).await;
+        tp.replace_raw(&spec(20), 42).await;
+        tp.append(30, &[spec(10), spec(30)]).await;
+        assert_eq!(
+            tp.breakpoint_events().await,
+            [
+                (BreakpointEventReason::New, Some(10)),
+                (BreakpointEventReason::New, Some(30))
+            ]
+        );
     }
 
     #[tokio::test]

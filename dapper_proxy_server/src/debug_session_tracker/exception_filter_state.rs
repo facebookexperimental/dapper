@@ -27,7 +27,7 @@ pub(super) struct ExceptionFilterState {
     /// `replace`/`complete_response`/`track_request` and the sort
     /// invariant is enforced by construction.
     installed: Vec<ExceptionFilterEntry>,
-    /// In-flight `setExceptionBreakpoints` requests, keyed by client-frame
+    /// In-flight `setExceptionBreakpoints` requests, keyed by backend
     /// `Seq`. Each entry's `Vec<ExceptionFilterEntry>` is sorted by `filter`
     /// id and represents what the request was attempting to install. When
     /// the matching response arrives, the entry is popped and (on success)
@@ -43,7 +43,7 @@ impl ExceptionFilterState {
     }
 
     /// Record a pending `setExceptionBreakpoints` request keyed by its
-    /// client-frame `Seq`. Entries are sorted by `filter` id on store so
+    /// backend `Seq`. Entries are sorted by `filter` id on store so
     /// the eventual `installed` set is deterministic regardless of caller
     /// order.
     pub fn track_request(&mut self, seq: Seq, mut entries: Vec<ExceptionFilterEntry>) {
@@ -73,10 +73,7 @@ impl ExceptionFilterState {
         }
     }
 
-    /// Replace the installed set wholesale. Used by control-plane callers
-    /// (MCP/CLI) whose responses bypass `track_message_to_client`. The
-    /// caller is responsible for passing the post-builder *effective* set
-    /// — i.e. what was actually accepted by the adapter.
+    /// Replace the installed set without an adapter request.
     pub fn replace(&mut self, mut entries: Vec<ExceptionFilterEntry>) {
         entries.sort_unstable_by(|a, b| a.filter.cmp(&b.filter));
         self.installed = entries;

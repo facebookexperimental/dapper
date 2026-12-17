@@ -3,6 +3,8 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
+use std::sync::Arc;
+
 use dapper_dap_protocol::data_types::Breakpoint;
 use dapper_dap_protocol::data_types::BreakpointId;
 use dapper_dap_protocol::data_types::Source;
@@ -35,6 +37,9 @@ pub struct BreakpointInfo {
     pub message: Option<String>,
     #[serde(skip)]
     pub requested: Option<SourceBreakpoint>,
+    /// The adapter's location for IDE notifications, not a disk alias or control-plane field.
+    #[serde(skip)]
+    pub adapter_source: Option<Arc<Source>>,
     #[serde(flatten, skip_serializing_if = "IndexMap::is_empty")]
     pub extra: IndexMap<String, Value>,
 }
@@ -63,11 +68,16 @@ impl BreakpointInfo {
             message: self.message.clone(),
             line: Some(self.line),
             column: self.column,
-            source: Some(Source {
-                name: Some(source_name.to_string()),
-                path: Some(source_path.to_string()),
-                ..Default::default()
-            }),
+            source: Some(
+                self.adapter_source
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| Source {
+                        name: Some(source_name.to_string()),
+                        path: Some(source_path.to_string()),
+                        ..Default::default()
+                    }),
+            ),
             ..Default::default()
         }
     }

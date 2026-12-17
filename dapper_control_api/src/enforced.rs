@@ -165,6 +165,7 @@ fn breakpoint_without_values(breakpoint: BreakpointInfo) -> BreakpointInfo {
         mode,
         message: _,
         requested,
+        adapter_source: _,
         extra: _,
     } = breakpoint;
     BreakpointInfo {
@@ -178,6 +179,7 @@ fn breakpoint_without_values(breakpoint: BreakpointInfo) -> BreakpointInfo {
         mode,
         message: None,
         requested,
+        adapter_source: None,
         extra: Default::default(),
     }
 }
@@ -938,6 +940,10 @@ mod tests {
                     line: 12,
                     verified: false,
                     message: Some("condition failed with card 4111".to_owned()),
+                    adapter_source: Some(Arc::new(Source {
+                        adapter_data: Some(json!("not for control-plane callers")),
+                        ..Default::default()
+                    })),
                     extra: unknown_fields(),
                     ..Default::default()
                 }],
@@ -961,6 +967,7 @@ mod tests {
         let bp = &stripped.breakpoints["/src/pay.py"][0];
         assert_eq!(bp.line, 12);
         assert!(bp.message.is_none());
+        assert!(bp.adapter_source.is_none());
         assert!(bp.extra.is_empty());
     }
 

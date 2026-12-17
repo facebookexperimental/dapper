@@ -32,6 +32,7 @@ use dapper_dap_protocol::protocol::Message;
 use dapper_dap_protocol::protocol::Request;
 use dapper_dap_protocol::protocol::Response;
 use dapper_dap_protocol::requests::RequestCommand;
+use dapper_dap_protocol::requests::SetBreakpointsArguments;
 use dapper_dap_protocol::responses::ResponseBody;
 pub use dapper_session::BreakpointInfo;
 pub use dapper_session::ExceptionFilterEntry;
@@ -49,6 +50,28 @@ use tracker_inner::DebugSessionTrackerInner;
 
 use crate::dapper_event::DapperEvent;
 use crate::stop_policy;
+
+fn requested_breakpoints(args: &SetBreakpointsArguments) -> Option<(&str, Vec<SourceBreakpoint>)> {
+    if breakpoint_state::is_virtual(&args.source) {
+        return None;
+    }
+    let path = args
+        .source
+        .path
+        .as_deref()
+        .filter(|path| !path.is_empty())?;
+    let specs = args.breakpoints.clone().unwrap_or_else(|| {
+        args.lines
+            .iter()
+            .flatten()
+            .map(|&line| SourceBreakpoint {
+                line,
+                ..Default::default()
+            })
+            .collect()
+    });
+    Some((path, specs))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientType {
@@ -152,39 +175,29 @@ impl DebugSessionTracker {
         f(&mut self.inner.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Track a message from a client going to the backend.
+    /// Both clients must use the backend seq here, after remapping.
     pub(crate) fn track_message_from_client(&self, message: &Message, client_type: ClientType) {
         if let Message::Request(request) = message {
             match &request.command {
-                // Only track the set breakpoints request for the main client
-                // As the 2nd clients already track the breakpoints they created explicitly in
-                // their set breakpoints function.
-                RequestCommand::SetBreakpoints(bp_args) if client_type == ClientType::Main => {
-                    if let Some(source_path) =
-                        bp_args.source.path.as_deref().filter(|p| !p.is_empty())
-                    {
-                        let specs = if let Some(breakpoints) = &bp_args.breakpoints {
-                            breakpoints.clone()
-                        } else if let Some(lines) = &bp_args.lines {
-                            lines
-                                .iter()
-                                .map(|&line| SourceBreakpoint {
-                                    line,
-                                    ..Default::default()
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        self.track_breakpoint_request(request.seq, source_path, specs);
+                RequestCommand::SetBreakpoints(args) => {
+                    if let Some((path, specs)) = requested_breakpoints(args) {
+                        self.with_inner(|inner| {
+                            inner.breakpoint_state.track_request(
+                                request.seq,
+                                client_type,
+                                path.to_owned(),
+                                specs,
+                            );
+                        });
                     }
                 }
-                // Secondary clients record adapter-accepted filters explicitly.
-                RequestCommand::SetExceptionBreakpoints(args)
-                    if client_type == ClientType::Main =>
-                {
+                RequestCommand::SetExceptionBreakpoints(args) => {
                     let entries = exception_filter_state::parse_request_entries(args);
-                    self.track_exception_filter_request(request.seq, entries);
+                    self.with_inner(|inner| {
+                        inner
+                            .exception_filter_state
+                            .track_request(request.seq, entries);
+                    });
                 }
                 // Track launch/attach requests to capture session info
                 RequestCommand::Launch(args) => {
@@ -230,50 +243,32 @@ impl DebugSessionTracker {
     pub(crate) fn track_message_to_client(&self, message: &Message) {
         self.track_message_metadata_to_client(message);
         match message {
-            Message::Response(response) => self.track_execution_response_from_backend(response),
-            Message::Event(event) => self.track_execution_event_from_backend(event),
+            Message::Response(response) => {
+                self.track_response_from_backend(response);
+            }
+            Message::Event(event) => self.track_event_from_backend(event),
             _ => {}
         }
     }
 
     pub(crate) fn track_message_metadata_to_client(&self, message: &Message) {
-        if let Message::Response(response) = message {
-            if response.command_name() == "setBreakpoints" {
-                self.with_inner(|inner| inner.breakpoint_state.complete_response(response));
+        match message {
+            Message::Response(Response {
+                success: true,
+                body: ResponseBody::Initialize(caps),
+                ..
+            }) => {
+                self.with_inner(|inner| inner.adapter_capabilities = caps.clone());
             }
-            if response.success
-                && let ResponseBody::Initialize(caps) = &response.body
-            {
-                self.with_inner(|inner| {
-                    inner.adapter_capabilities = caps.clone();
-                });
-            }
-            if response.command_name() == "setExceptionBreakpoints" {
-                let success = response.success;
-                let request_seq = response.request_seq;
-                self.with_inner(|inner| {
-                    inner
-                        .exception_filter_state
-                        .complete_response(request_seq, success);
-                });
-            }
-        }
-        if let Message::Event(event) = message {
-            match &event.event {
-                EventKind::Output(_) => self.track_output_event(event),
-                EventKind::Breakpoint(bp_event) => {
-                    self.with_inner(|inner| {
-                        inner
-                            .breakpoint_state
-                            .apply_breakpoint_event(&bp_event.reason, &bp_event.breakpoint);
-                    });
-                }
-                _ => {}
-            }
+            Message::Event(event) => self.track_output_event(event),
+            _ => {}
         }
     }
 
-    pub(crate) fn track_execution_response_from_backend(&self, response: &Response) {
+    pub(crate) fn track_response_from_backend(
+        &self,
+        response: &Response,
+    ) -> Option<(String, BreakpointDiff)> {
         if response.command_name() == "disconnect" {
             self.disconnect.send_if_modified(|disconnect| {
                 let answers = *disconnect == SessionDisconnect::Sent(response.request_seq);
@@ -287,10 +282,20 @@ impl DebugSessionTracker {
             inner
                 .execution_state
                 .track_response(response, inner.adapter_capabilities.as_ref());
-        });
+            match response.command_name() {
+                "setBreakpoints" => inner.breakpoint_state.complete_response(response),
+                "setExceptionBreakpoints" => {
+                    inner
+                        .exception_filter_state
+                        .complete_response(response.request_seq, response.success);
+                    None
+                }
+                _ => None,
+            }
+        })
     }
 
-    pub(crate) fn track_execution_event_from_backend(&self, event: &Event) {
+    pub(crate) fn track_event_from_backend(&self, event: &Event) {
         if let EventKind::Capabilities(caps_event) = &event.event {
             self.with_inner(|inner| {
                 apply_capabilities_event(
@@ -312,7 +317,14 @@ impl DebugSessionTracker {
                 "detected backend is a dapper proxy; relay candidate"
             );
         }
-        self.with_inner(|inner| inner.execution_state.track_event(event));
+        self.with_inner(|inner| {
+            inner.execution_state.track_event(event);
+            if let EventKind::Breakpoint(bp) = &event.event {
+                inner
+                    .breakpoint_state
+                    .apply_breakpoint_event(&bp.reason, &bp.breakpoint);
+            }
+        });
     }
 
     pub(crate) fn get_breakpoints(&self, source_path: &str) -> Vec<BreakpointInfo> {
@@ -388,24 +400,6 @@ impl DebugSessionTracker {
         self.with_inner(|inner| inner.execution_state.is_all_stopped())
     }
 
-    /// Track a setBreakpoints request's source path to match with its response later
-    fn track_breakpoint_request(&self, seq: Seq, source_path: &str, specs: Vec<SourceBreakpoint>) {
-        self.with_inner(|inner| {
-            inner
-                .breakpoint_state
-                .track_request(seq, source_path.to_string(), specs);
-        });
-    }
-
-    /// Track a setExceptionBreakpoints request keyed by its main-client seq
-    /// so we can commit the entries on a successful response.
-    fn track_exception_filter_request(&self, seq: Seq, entries: Vec<ExceptionFilterEntry>) {
-        self.with_inner(|inner| {
-            inner.exception_filter_state.track_request(seq, entries);
-        });
-    }
-
-    /// Replace a secondary client's filters with the adapter-accepted set.
     pub(crate) fn update_exception_filters(&self, entries: Vec<ExceptionFilterEntry>) {
         self.with_inner(|inner| {
             inner.exception_filter_state.replace(entries);
@@ -672,7 +666,7 @@ mod tests {
 
         tracker.track_execution_request_to_backend(&request(2, RequestCommand::Disconnect(None)));
         tracker.track_execution_request_to_backend(&request(3, RequestCommand::Disconnect(None)));
-        tracker.track_execution_response_from_backend(&response(3, ResponseBody::Disconnect));
+        tracker.track_response_from_backend(&response(3, ResponseBody::Disconnect));
         assert_eq!(
             *session_disconnect.borrow(),
             SessionDisconnect::Sent(Seq(2)),
@@ -690,7 +684,7 @@ mod tests {
             "body": {"error": {"id": 1, "format": "elf-core does not support detaching from processes"}},
         }))
         .expect("lldb-dap's failed disconnect answer should parse");
-        tracker.track_execution_response_from_backend(&failed);
+        tracker.track_response_from_backend(&failed);
         assert_eq!(
             *session_disconnect.borrow(),
             SessionDisconnect::Answered,
@@ -1100,7 +1094,7 @@ mod tests {
                 ..Default::default()
             }),
         };
-        tracker.track_execution_response_from_backend(&continue_response);
+        tracker.track_response_from_backend(&continue_response);
         tracker.track_message_to_client(&Message::Response(continue_response));
         assert!(!tracker.is_stopped());
 
@@ -1967,27 +1961,22 @@ mod tests {
     }
 
     #[test]
-    fn test_secondary_client_request_not_tracked_in_pending() {
-        // Secondary clients (control-plane MCP/CLI) shouldn't add pending
-        // entries via `track_message_from_client` because their responses
-        // don't reach `track_message_metadata_to_client`. They use the explicit
-        // `update_exception_filters` setter instead.
+    fn rejected_secondary_exception_filters_preserve_the_installed_set() {
         let tracker = test_tracker();
-        let request = make_set_exception_breakpoints_request(Seq(7), vec!["uncaught"]);
-        tracker.track_message_from_client(&Message::Request(request), ClientType::Secondary);
-
-        // A subsequent successful response should NOT commit anything,
-        // because no pending entry was recorded.
-        let response = make_set_exception_breakpoints_response(20.into(), Seq(7), true);
-        tracker.track_message_to_client(&Message::Response(response));
-
-        assert!(tracker.get_installed_exception_filters().is_empty());
+        for (seq, filter, success) in [(7, "uncaught", true), (8, "raised", false)] {
+            let request = make_set_exception_breakpoints_request(Seq(seq), vec![filter]);
+            tracker.track_message_from_client(&request.into(), ClientType::Secondary);
+            let response =
+                make_set_exception_breakpoints_response(Seq(seq + 10), Seq(seq), success);
+            tracker.track_response_from_backend(&response);
+            let installed = tracker.get_installed_exception_filters();
+            assert_eq!(installed.len(), 1);
+            assert_eq!(installed[0].filter, "uncaught");
+        }
     }
 
     #[test]
     fn test_explicit_update_exception_filters_replaces() {
-        // Control-plane setter path: explicit replace bypasses the
-        // pending-request bookkeeping and updates `installed` directly.
         let tracker = test_tracker();
         tracker.update_exception_filters(vec![
             ExceptionFilterEntry {

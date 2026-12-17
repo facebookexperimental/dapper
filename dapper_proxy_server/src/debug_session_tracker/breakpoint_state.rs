@@ -4,15 +4,23 @@
 // LICENSE file in the root directory of this source tree.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use dapper_dap_protocol::data_types::Breakpoint;
 use dapper_dap_protocol::data_types::BreakpointId;
 use dapper_dap_protocol::data_types::Seq;
+use dapper_dap_protocol::data_types::Source;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::enums::BreakpointEventReason;
+use dapper_dap_protocol::events::BreakpointEventBody;
+use dapper_dap_protocol::events::EventKind;
+use dapper_dap_protocol::protocol::Event;
 use dapper_dap_protocol::protocol::Response;
 use dapper_dap_protocol::responses::ResponseBody;
 use dapper_session::BreakpointInfo;
+
+use super::ClientType;
 
 /// Represents the difference between old and new breakpoints
 #[derive(Debug)]
@@ -58,11 +66,42 @@ impl BreakpointDiff {
 
         Self { to_add, to_remove }
     }
+
+    pub(crate) fn events(&self, path: &str) -> impl Iterator<Item = Event> {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path);
+        [
+            (BreakpointEventReason::Removed, &self.to_remove),
+            (BreakpointEventReason::New, &self.to_add),
+        ]
+        .into_iter()
+        .flat_map(move |(reason, breakpoints)| {
+            breakpoints
+                .iter()
+                .filter(|bp| bp.log_message.is_none() && bp.id.is_some())
+                .map(move |bp| {
+                    Event::new(EventKind::Breakpoint(BreakpointEventBody {
+                        reason: reason.clone(),
+                        breakpoint: bp.to_dap_breakpoint(path, name),
+                        ..Default::default()
+                    }))
+                })
+        })
+    }
+}
+
+pub(super) fn is_virtual(source: &Source) -> bool {
+    source
+        .source_reference
+        .is_some_and(|reference| reference > 0)
 }
 
 /// Tracks setBreakpoints requests to match with responses
 #[derive(Debug, Clone)]
 struct PendingBreakpointRequest {
+    client: ClientType,
     source_path: String,
     specs: Vec<SourceBreakpoint>,
 }
@@ -84,50 +123,57 @@ impl BreakpointState {
     }
 
     /// Track a setBreakpoints request
-    pub fn track_request(&mut self, seq: Seq, source_path: String, specs: Vec<SourceBreakpoint>) {
-        self.pending_requests
-            .insert(seq, PendingBreakpointRequest { source_path, specs });
+    pub fn track_request(
+        &mut self,
+        seq: Seq,
+        client: ClientType,
+        source_path: String,
+        specs: Vec<SourceBreakpoint>,
+    ) {
+        self.pending_requests.insert(
+            seq,
+            PendingBreakpointRequest {
+                client,
+                source_path,
+                specs,
+            },
+        );
     }
 
     /// Complete the pending request a `setBreakpoints` response answers. Only a
     /// successful response replaces the source's breakpoints.
-    pub fn complete_response(&mut self, response: &Response) {
+    pub fn complete_response(&mut self, response: &Response) -> Option<(String, BreakpointDiff)> {
         match &response.body {
             ResponseBody::SetBreakpoints(body) if response.success => {
-                self.update_breakpoints_from_response(response.request_seq, &body.breakpoints);
+                self.update_breakpoints_from_response(response.request_seq, &body.breakpoints)
             }
             _ => {
                 self.pending_requests.remove(&response.request_seq);
+                None
             }
         }
     }
 
-    /// Update breakpoints for a source file based on a setBreakpoints response,
-    /// using the stored request specs for positional fallback when the response
-    /// omits the `line` field.
     fn update_breakpoints_from_response(
         &mut self,
         request_seq: Seq,
         response_breakpoints: &[Breakpoint],
-    ) -> bool {
-        if let Some(request) = self.pending_requests.remove(&request_seq) {
-            let breakpoints = breakpoints_with_fallback(response_breakpoints, &request.specs);
-            let resolved = resolved_source_path(response_breakpoints);
-            tracing::debug!(
-                request_seq = request_seq.as_i64(),
-                source_path = %request.source_path,
-                resolved_source_path = ?resolved,
-                breakpoint_count = breakpoints.len(),
-                "Updating breakpoints from response"
-            );
-            self.replace_source(&request.source_path, resolved, breakpoints);
-            true
-        } else {
-            tracing::warn!(
-                request_seq = request_seq.as_i64(),
-                "Received setBreakpoints response without matching request - source path unknown, skipping update"
-            );
-            false
+    ) -> Option<(String, BreakpointDiff)> {
+        let request = self.pending_requests.remove(&request_seq)?;
+        let breakpoints = breakpoints_with_fallback(response_breakpoints, &request.specs);
+        let resolved = resolved_source_path(response_breakpoints);
+        match request.client {
+            ClientType::Main => {
+                self.replace_source(&request.source_path, resolved, breakpoints);
+                None
+            }
+            ClientType::Secondary => {
+                let diff = self.replace_with_diff(&request.source_path, resolved, breakpoints);
+                Some((
+                    resolved.map(str::to_owned).unwrap_or(request.source_path),
+                    diff,
+                ))
+            }
         }
     }
 
@@ -269,6 +315,9 @@ impl BreakpointState {
 
     fn apply_changed_fields(existing: &mut BreakpointInfo, bp_id: BreakpointId, bp: &Breakpoint) {
         existing.verified = bp.verified;
+        if let Some(source) = &bp.source {
+            existing.adapter_source = Some(Arc::new(source.clone()));
+        }
         if bp.message.is_some() || bp.verified {
             existing.message = bp.message.clone();
         }
@@ -307,12 +356,7 @@ impl BreakpointState {
 
         match reason {
             BreakpointEventReason::Changed => {
-                let target_path = bp
-                    .source
-                    .as_ref()
-                    .and_then(|s| s.path.as_deref())
-                    .filter(|p| !p.is_empty())
-                    .map(|p| self.resolve_alias(p).to_owned());
+                let target_path = disk_path(bp).map(|p| self.resolve_alias(p).to_owned());
                 let Some((file_path, breakpoints, pos)) = self.find_by_id(bp_id) else {
                     tracing::debug!(
                         bp_id = ?bp_id,
@@ -337,15 +381,10 @@ impl BreakpointState {
                 self.prune_empty_sources();
             }
             BreakpointEventReason::New => {
-                let Some(source_path) = bp
-                    .source
-                    .as_ref()
-                    .and_then(|s| s.path.as_deref())
-                    .filter(|p| !p.is_empty())
-                else {
+                let Some(source_path) = disk_path(bp) else {
                     tracing::warn!(
                         bp_id = ?bp_id,
-                        "Ignoring new breakpoint event with no source path"
+                        "Ignoring new breakpoint event with no disk path"
                     );
                     return;
                 };
@@ -376,6 +415,7 @@ impl BreakpointState {
                     line,
                     verified: bp.verified,
                     id: Some(bp_id),
+                    adapter_source: bp.source.clone().map(Arc::new),
                     column: Self::event_column(bp_id, bp.column),
                     message: bp.message.clone(),
                     condition: None,
@@ -432,27 +472,28 @@ pub(crate) fn breakpoints_with_fallback(
                 log_message: spec.and_then(|s| s.log_message.clone()),
                 mode: spec.and_then(|s| s.mode.clone()),
                 requested: spec.cloned(),
+                adapter_source: bp.source.clone().map(Arc::new),
                 ..Default::default()
             })
         })
         .collect()
 }
 
-/// Extract the resolved source path from response breakpoints if any breakpoint
-/// includes a non-empty `source.path`. Returns `None` if none does.
+fn disk_path(bp: &Breakpoint) -> Option<&str> {
+    bp.source
+        .as_ref()
+        .filter(|source| !is_virtual(source))
+        .and_then(|source| source.path.as_deref())
+        .filter(|path| !path.is_empty())
+}
+
 pub(crate) fn resolved_source_path(response_breakpoints: &[Breakpoint]) -> Option<&str> {
-    response_breakpoints.iter().find_map(|bp| {
-        bp.source
-            .as_ref()
-            .and_then(|s| s.path.as_deref())
-            .filter(|path| !path.is_empty())
-    })
+    response_breakpoints.iter().find_map(disk_path)
 }
 
 #[cfg(test)]
 mod tests {
     use dapper_dap_protocol::data_types::BreakpointId;
-    use dapper_dap_protocol::data_types::Source;
 
     use super::*;
 
@@ -587,6 +628,7 @@ mod tests {
         let mut state = BreakpointState::new();
         state.track_request(
             Seq(1),
+            ClientType::Secondary,
             "/test.rs".into(),
             vec![SourceBreakpoint {
                 line: 10,
@@ -603,7 +645,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert!(updated);
+        assert!(updated.is_some());
 
         let breakpoints = state.get_breakpoints("/test.rs");
         assert_eq!(breakpoints.len(), 1);
@@ -617,7 +659,7 @@ mod tests {
         let mut state = BreakpointState::new();
 
         let updated = state.update_breakpoints_from_response(Seq(999), &[]);
-        assert!(!updated);
+        assert!(updated.is_none());
 
         let breakpoints = state.get_breakpoints("/any.rs");
         assert!(breakpoints.is_empty());
@@ -634,7 +676,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        state.track_request(Seq(1), "/test.rs".into(), vec![]);
+        state.track_request(Seq(1), ClientType::Main, "/test.rs".into(), vec![]);
         let response: Response = serde_json::from_value(serde_json::json!({
             "seq": 2,
             "request_seq": 1,
@@ -676,6 +718,78 @@ mod tests {
         let source = bp.source.unwrap();
         assert_eq!(source.path, Some("/src/main.rs".into()));
         assert_eq!(source.name, Some("main.rs".into()));
+    }
+
+    #[test]
+    fn disk_replacement_keeps_specs_when_a_breakpoint_resolves_to_a_virtual_source() {
+        let mut state = BreakpointState::new();
+        state.replace_source("/disk", None, vec![resolved_breakpoint(10)]);
+        let specs = [30, 20].map(|line| SourceBreakpoint {
+            line,
+            condition: Some(format!("x == {line}")),
+            ..Default::default()
+        });
+        state.track_request(
+            Seq(1),
+            ClientType::Secondary,
+            "/disk".into(),
+            specs.to_vec(),
+        );
+        let reply = [("/virtual", 42), ("/real", 0)].map(|(path, reference)| Breakpoint {
+            source: Some(Source {
+                path: Some(path.into()),
+                source_reference: Some(reference),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (path, diff) = state
+            .update_breakpoints_from_response(Seq(1), &reply)
+            .unwrap();
+        assert_eq!(path, "/real");
+        assert_eq!(diff.to_remove, [resolved_breakpoint(10)]);
+        assert!(state.get_breakpoints("/virtual").is_empty());
+        let disk = state.get_breakpoints("/disk");
+        for (tracked, resolved) in disk.iter().zip(&reply) {
+            assert_eq!(tracked.adapter_source.as_deref(), resolved.source.as_ref());
+            assert!(
+                serde_json::to_value(tracked)
+                    .unwrap()
+                    .get("adapterSource")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            disk.iter().map(SourceBreakpoint::from).collect::<Vec<_>>(),
+            specs
+        );
+    }
+
+    #[test]
+    fn virtual_source_metadata_does_not_override_a_breakpoint_id() {
+        let mut state = BreakpointState::new();
+        let mut bp = Breakpoint {
+            id: Some(BreakpointId(1)),
+            line: Some(10),
+            source: Some(Source {
+                path: Some("/test.rs".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.apply_breakpoint_event(&BreakpointEventReason::New, &bp);
+        bp.source.as_mut().unwrap().source_reference = Some(42);
+        bp.line = Some(20);
+        bp.source.as_mut().unwrap().path = Some("/other.rs".into());
+        state.apply_breakpoint_event(&BreakpointEventReason::Changed, &bp);
+        let disk = state.get_breakpoints("/test.rs");
+        assert_eq!(disk[0].line, 20);
+        assert_eq!(disk[0].adapter_source.as_deref(), bp.source.as_ref());
+        state.apply_breakpoint_event(&BreakpointEventReason::Removed, &bp);
+        assert!(state.get_breakpoints("/test.rs").is_empty());
+        bp.id = Some(BreakpointId(2));
+        state.apply_breakpoint_event(&BreakpointEventReason::New, &bp);
+        assert!(state.breakpoints.is_empty());
     }
 
     #[test]
@@ -1081,6 +1195,7 @@ mod tests {
         let mut state = BreakpointState::new();
         state.track_request(
             Seq(1),
+            ClientType::Secondary,
             "/requested/path.rs".into(),
             vec![SourceBreakpoint {
                 line: 10,
@@ -1101,7 +1216,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert!(updated);
+        assert!(updated.is_some());
 
         let bps_by_resolved = state.get_breakpoints("/resolved/path.rs");
         assert_eq!(bps_by_resolved.len(), 1);
@@ -1121,6 +1236,7 @@ mod tests {
         let mut state = BreakpointState::new();
         state.track_request(
             Seq(1),
+            ClientType::Secondary,
             "/requested/path.rs".into(),
             vec![SourceBreakpoint {
                 line: 10,
@@ -1141,7 +1257,12 @@ mod tests {
             }],
         );
 
-        state.track_request(Seq(2), "/requested/path.rs".into(), vec![]);
+        state.track_request(
+            Seq(2),
+            ClientType::Secondary,
+            "/requested/path.rs".into(),
+            vec![],
+        );
         state.update_breakpoints_from_response(Seq(2), &[]);
 
         assert!(

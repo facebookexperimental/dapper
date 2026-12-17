@@ -16,9 +16,7 @@ use dapper_dap_protocol::data_types::Source as DapSource;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::data_types::VariablesReference;
-use dapper_dap_protocol::enums::BreakpointEventReason;
 use dapper_dap_protocol::enums::EvaluateContext;
-use dapper_dap_protocol::events::BreakpointEventBody;
 use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::protocol as dap;
 use dapper_dap_protocol::requests::CancelArguments;
@@ -50,7 +48,6 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::dapper_event::DapperEvent;
-use crate::debug_session_tracker::BreakpointInfo;
 use crate::debug_session_tracker::DebugSessionTracker;
 use crate::session_init::build_set_exception_breakpoints_request;
 use crate::session_init::validate_exception_filter_ids;
@@ -705,55 +702,19 @@ impl ProxyClient {
 
         let bp_body: SetBreakpointsResponseBody = self.round_trip_body(request).await?;
 
-        let resolved_breakpoints = crate::debug_session_tracker::breakpoints_with_fallback(
+        let breakpoints = crate::debug_session_tracker::breakpoints_with_fallback(
             &bp_body.breakpoints,
             &merged_specs,
         );
-
-        let resolved_source_path =
-            crate::debug_session_tracker::resolved_source_path(&bp_body.breakpoints);
-        let effective_source_path = resolved_source_path.unwrap_or(source_path);
-
-        let effective_source_name = Path::new(effective_source_path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(effective_source_path);
-
+        let source_path = crate::debug_session_tracker::resolved_source_path(&bp_body.breakpoints)
+            .unwrap_or(source_path)
+            .to_owned();
         let new_count = breakpoint_specs.len();
-        let existing_count = merged_specs.len().saturating_sub(new_count);
-
-        let diff = self.debug_session_tracker.track_breakpoints_with_source(
-            source_path,
-            resolved_source_path,
-            resolved_breakpoints.clone(),
-        );
-
-        // Send "removed" events for breakpoints to remove
-        if !diff.to_remove.is_empty() {
-            self.send_breakpoint_events(
-                BreakpointEventReason::Removed,
-                effective_source_path,
-                effective_source_name,
-                &diff.to_remove,
-            )
-            .await;
-        }
-        // Send "new" events for breakpoints to add
-        if !diff.to_add.is_empty() {
-            self.send_breakpoint_events(
-                BreakpointEventReason::New,
-                effective_source_path,
-                effective_source_name,
-                &diff.to_add,
-            )
-            .await;
-        }
-
         Ok(dapper_session::SetBreakpointsResult {
-            breakpoints: resolved_breakpoints,
-            source_path: effective_source_path.to_owned(),
+            breakpoints,
+            source_path,
             new_count,
-            existing_count,
+            existing_count: merged_specs.len().saturating_sub(new_count),
             ..Default::default()
         })
     }
@@ -840,9 +801,6 @@ impl ProxyClient {
 
         self.round_trip(request).await?;
 
-        self.debug_session_tracker
-            .update_exception_filters(effective.clone());
-
         Ok(SetExceptionBreakpointsResult {
             installed: effective,
             new_count,
@@ -904,61 +862,6 @@ impl ProxyClient {
                 .try_into()
                 .context("Failed to serialize DapperEvent")?,
         )
-    }
-
-    /// Send breakpoint events for the given reason.
-    /// Logpoints are excluded to not confuse users as they do not stop execution
-    async fn send_breakpoint_events(
-        &self,
-        reason: BreakpointEventReason,
-        source_path: &str,
-        source_name: &str,
-        breakpoints: &[BreakpointInfo],
-    ) {
-        tracing::debug!(
-            source_path = %source_path,
-            reason = %reason,
-            count = breakpoints.len(),
-            "Sending breakpoint events"
-        );
-
-        for (idx, bp) in breakpoints.iter().enumerate() {
-            if bp.log_message.is_some() {
-                tracing::debug!(
-                    index = idx,
-                    line = bp.line,
-                    "Skipping breakpoint event for logpoint"
-                );
-                continue;
-            }
-
-            // Skip sending events for breakpoints without an ID to avoid addressing wrong breakpoints
-            if bp.id.is_none() {
-                tracing::warn!(
-                    index = idx,
-                    line = bp.line,
-                    "Skipping breakpoint event for breakpoint without ID"
-                );
-                continue;
-            }
-
-            let dap_breakpoint = bp.to_dap_breakpoint(source_path, source_name);
-
-            let event_kind = EventKind::Breakpoint(BreakpointEventBody {
-                reason: reason.clone(),
-                breakpoint: dap_breakpoint,
-                extra: Default::default(),
-            });
-
-            match self.event_channel.send_event(event_kind) {
-                Ok(_) => {
-                    tracing::debug!(index = idx, reason = %reason, "Successfully sent breakpoint event")
-                }
-                Err(e) => {
-                    tracing::warn!(index = idx, reason = %reason, error = ?e, "Failed to send breakpoint event")
-                }
-            }
-        }
     }
 }
 

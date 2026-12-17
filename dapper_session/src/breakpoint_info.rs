@@ -62,23 +62,58 @@ impl From<&BreakpointInfo> for SourceBreakpoint {
 
 impl BreakpointInfo {
     pub fn to_dap_breakpoint(&self, source_path: &str, source_name: &str) -> Breakpoint {
+        let mut source = self.adapter_source.as_deref().cloned().unwrap_or_default();
+        if source.path.as_deref().is_none_or(str::is_empty)
+            && source
+                .source_reference
+                .is_none_or(|reference| reference <= 0)
+        {
+            source.path = Some(source_path.to_owned());
+            source.name.get_or_insert_with(|| source_name.to_owned());
+        }
         Breakpoint {
             id: self.id,
             verified: self.verified,
             message: self.message.clone(),
             line: Some(self.line),
             column: self.column,
-            source: Some(
-                self.adapter_source
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| Source {
-                        name: Some(source_name.to_string()),
-                        path: Some(source_path.to_string()),
-                        ..Default::default()
-                    }),
-            ),
+            source: Some(source),
             ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakpoint_uses_disk_path_only_when_the_adapter_supplies_no_location() {
+        for (path, source_reference, expected) in [
+            (None, None, Some("/test.rs")),
+            (Some(""), Some(0), Some("/test.rs")),
+            (None, Some(-1), Some("/test.rs")),
+            (Some("/resolved.rs"), None, Some("/resolved.rs")),
+            (None, Some(42), None),
+        ] {
+            let source = Source {
+                name: Some("adapter label".into()),
+                path: path.map(str::to_owned),
+                source_reference,
+                ..Default::default()
+            };
+            let info = BreakpointInfo {
+                adapter_source: Some(Arc::new(source.clone())),
+                ..Default::default()
+            };
+            let breakpoint = info.to_dap_breakpoint("/test.rs", "test.rs");
+            assert_eq!(
+                breakpoint.source,
+                Some(Source {
+                    path: expected.map(str::to_owned),
+                    ..source
+                })
+            );
         }
     }
 }

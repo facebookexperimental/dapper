@@ -232,12 +232,17 @@ impl BreakpointState {
                 self.path_aliases.retain(|_, target| target != &key);
                 self.breakpoints.remove(&key)
             } else {
-                self.remove_unless_aliased(&key)
+                let removed = self.remove_unless_aliased(&key);
+                if !self.breakpoints.contains_key(&key) {
+                    self.path_aliases.retain(|_, target| target != &key);
+                }
+                removed
             }
         } else {
             if key != requested {
                 self.record_path_alias(requested, &key);
             }
+            self.path_aliases.remove(&key);
             self.breakpoints.insert(key, breakpoints)
         };
         if let Some(mut old) = old {
@@ -1747,9 +1752,8 @@ mod tests {
     #[test]
     fn test_apply_breakpoint_event_prefers_direct_entry_over_alias() {
         let mut state = BreakpointState::new();
-        state.replace_source(
-            "/p",
-            Some("/q"),
+        state.update_breakpoints(
+            "/q",
             vec![BreakpointInfo {
                 line: 10,
                 verified: true,
@@ -1757,9 +1761,8 @@ mod tests {
                 ..Default::default()
             }],
         );
-        state.replace_source(
-            "/x",
-            Some("/p"),
+        state.update_breakpoints(
+            "/p",
             vec![BreakpointInfo {
                 line: 20,
                 verified: true,
@@ -1767,6 +1770,8 @@ mod tests {
                 ..Default::default()
             }],
         );
+        state.record_path_alias("/p", "/q");
+        state.record_path_alias("/x", "/p");
 
         // `/p` has both a direct entry and an alias to `/q`; direct entry wins.
         state.apply_breakpoint_event(
@@ -1856,5 +1861,65 @@ mod tests {
         assert_eq!(resolved[1].id, Some(BreakpointId(3)));
         assert_eq!(resolved[1].line, 0);
         assert_eq!(resolved[1].column, Some(0));
+    }
+
+    #[test]
+    fn test_replace_source_drops_shadowed_alias_on_canonical_target() {
+        let make_state = || {
+            let mut state = BreakpointState::new();
+            state.replace_source(
+                "/p",
+                Some("/q"),
+                vec![BreakpointInfo {
+                    line: 10,
+                    verified: true,
+                    id: Some(BreakpointId(1)),
+                    ..Default::default()
+                }],
+            );
+            state.replace_source(
+                "/x",
+                Some("/p"),
+                vec![BreakpointInfo {
+                    line: 20,
+                    verified: true,
+                    id: Some(BreakpointId(2)),
+                    ..Default::default()
+                }],
+            );
+            state
+        };
+
+        let mut clear_state = make_state();
+        assert!(!clear_state.path_aliases.contains_key("/p"));
+        clear_state.replace_source("/p", None, vec![]);
+        assert!(clear_state.get_breakpoints("/p").is_empty());
+        assert!(clear_state.get_breakpoints("/x").is_empty());
+        assert_eq!(clear_state.get_breakpoints("/q").len(), 1);
+        assert_eq!(clear_state.get_breakpoints("/q")[0].line, 10);
+
+        let mut update_state = make_state();
+        update_state.replace_source("/p", None, vec![resolved_breakpoint(99)]);
+        assert_eq!(update_state.get_breakpoints("/p")[0].line, 99);
+        assert_eq!(update_state.get_breakpoints("/x")[0].line, 99);
+        assert_eq!(update_state.get_breakpoints("/q")[0].line, 10);
+
+        let mut event_state = make_state();
+        event_state.apply_breakpoint_event(
+            &BreakpointEventReason::Removed,
+            &Breakpoint {
+                id: Some(BreakpointId(2)),
+                ..Default::default()
+            },
+        );
+        assert!(event_state.get_breakpoints("/p").is_empty());
+        assert!(event_state.get_breakpoints("/x").is_empty());
+        assert_eq!(event_state.get_breakpoints("/q")[0].line, 10);
+
+        let mut dangling_state = BreakpointState::new();
+        dangling_state.replace_source("/a", Some("/b"), vec![resolved_breakpoint(10)]);
+        dangling_state.replace_source("/b", Some("/c"), vec![]);
+        assert!(dangling_state.breakpoints.is_empty());
+        assert!(dangling_state.path_aliases.is_empty());
     }
 }

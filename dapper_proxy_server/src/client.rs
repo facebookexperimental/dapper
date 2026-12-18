@@ -43,12 +43,17 @@ use dapper_session::NavigationType;
 use dapper_session::RawDapResult;
 use dapper_session::SetExceptionBreakpointsResult;
 use dapper_session::WaitedEvent;
+use dapper_session::observation::CallGuard;
+use dapper_session::observation::CallKind;
+use dapper_session::observation::Labels;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::dapper_event::DapperEvent;
 use crate::debug_session_tracker::DebugSessionTracker;
+use crate::observation::Observation;
+use crate::observation::Origin;
 use crate::session_init::build_set_exception_breakpoints_request;
 use crate::session_init::validate_exception_filter_ids;
 
@@ -83,6 +88,7 @@ pub(crate) enum Dispatch {
 }
 
 pub struct ProxyRequest {
+    pub(crate) origin: Origin,
     pub(crate) client_id: ClientId,
     pub(crate) request: dap::Request,
     pub(crate) dispatch: Dispatch,
@@ -144,6 +150,7 @@ impl ClientId {
 
 #[derive(Clone)]
 pub struct ProxyClient {
+    origin: Origin,
     id: ClientId,
     to_server: mpsc::UnboundedSender<ProxyRequest>,
     event_channel: EventChannel,
@@ -164,6 +171,7 @@ impl ProxyClient {
         breakpoint_update_lock: Arc<Mutex<()>>,
     ) -> Self {
         Self {
+            origin: Origin::Secondary,
             id,
             to_server,
             event_channel,
@@ -171,6 +179,34 @@ impl ProxyClient {
             config,
             breakpoint_update_lock,
         }
+    }
+
+    pub fn observation_enabled(&self) -> bool {
+        self.debug_session_tracker.capture.is_some()
+    }
+
+    /// Scope the client, not a task: expansions and detached teardown can
+    /// issue more requests for this invocation after its caller goes away.
+    pub fn observe_call(
+        &self,
+        kind: CallKind,
+        labels: Labels,
+        overridden: bool,
+    ) -> Option<(Self, CallGuard)> {
+        let capture = self.debug_session_tracker.capture.clone()?;
+        let labels = if kind.allows_labels(capture.policy, overridden) {
+            labels
+        } else {
+            Labels::Withheld
+        };
+        let id = capture.next_call();
+        let mut scoped = self.clone();
+        scoped.origin = Origin::Call { id, overridden };
+        capture.publish(Observation::Started { id, kind, labels });
+        let guard = CallGuard::new(move |outcome| {
+            capture.publish(Observation::Finished { id, outcome });
+        });
+        Some((scoped, guard))
     }
 
     pub fn debug_session_tracker(&self) -> &DebugSessionTracker {
@@ -200,6 +236,7 @@ impl ProxyClient {
         let (result, result_receiver) = oneshot::channel();
         self.to_server
             .send(ProxyRequest {
+                origin: self.origin,
                 client_id: self.id.clone(),
                 request,
                 dispatch,

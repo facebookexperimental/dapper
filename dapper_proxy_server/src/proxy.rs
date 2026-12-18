@@ -38,6 +38,7 @@ use crate::client::ProxyRequest;
 use crate::debug_session_tracker::BreakpointDiff;
 use crate::debug_session_tracker::ClientType;
 use crate::debug_session_tracker::DebugSessionTracker;
+use crate::observation::Origin;
 use crate::session_stamp;
 use crate::transport::DuplexChannel;
 use crate::transport::ReadChannel;
@@ -165,6 +166,7 @@ impl PendingReplies {
         &self,
         tracker: &DebugSessionTracker,
         request: &dap::Request,
+        origin: Origin,
     ) -> (
         oneshot::Receiver<dap::Response>,
         oneshot::Receiver<dap::Event>,
@@ -176,7 +178,7 @@ impl PendingReplies {
         // waiter for every request.
         inner.responses.retain(|_, waiter| !waiter.is_closed());
         inner.stops.retain(|waiter| !waiter.is_closed());
-        tracker.track_dispatch(request, crate::observation::Origin::Secondary);
+        tracker.track_dispatch(request, origin);
         inner.responses.insert(BackendSeq(request.seq), response_tx);
         inner.stops.push(stop_tx);
         (response, stop)
@@ -480,6 +482,7 @@ impl ProxyServer {
         debug_session_tracker: DebugSessionTracker,
     ) -> anyhow::Result<()> {
         while let Some(ProxyRequest {
+            origin,
             client_id,
             mut request,
             dispatch,
@@ -505,7 +508,8 @@ impl ProxyServer {
             // from any external source (e.g. an MCP tool input piping a
             // user-specified seq) through this path without translation. See
             // the doc on `translate_cancel` for the matching invariant.
-            let (response, stop) = pending_replies.register(&debug_session_tracker, &request);
+            let (response, stop) =
+                pending_replies.register(&debug_session_tracker, &request, origin);
             let msg: Message = request.into();
             debug_session_tracker.track_message_from_client(&msg, ClientType::Secondary);
             tracing::trace!(target: "dap", source = %MessageSource::ControlPlane, message = ?msg);
@@ -907,6 +911,159 @@ mod tests {
             .try_into()
             .expect("DapperEvent converts to an event kind");
         Event::new(kind).into()
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_keep_their_origins_after_cancellation() {
+        use dapper_access::Policy;
+        use dapper_session::observation::CallId;
+        use dapper_session::observation::CallKind;
+        use dapper_session::observation::CallOutcome;
+        use dapper_session::observation::Labels;
+
+        use crate::observation::Evidence;
+        use crate::observation::Observation;
+
+        let (duplex, mut adapter) = DuplexChannel::in_memory(4096);
+        let (server, mut main) = DuplexChannel::in_memory(4096);
+        let backend = Backend {
+            duplex,
+            handle: None,
+            process_id: None,
+            exit_status: None,
+            adapter: None,
+        };
+        let proxy = ProxyServer::new(
+            backend,
+            DapperConfig::default(),
+            None,
+            SessionId::generate(),
+            None,
+        )
+        .with_observation(Policy::UNRESTRICTED)
+        .unwrap();
+        let root = proxy.create_client(ClientId::new("test"));
+        let reader = root.debug_session_tracker().observation_reader().unwrap();
+        let before = reader.latest().await;
+        let task = tokio::spawn(proxy.run_headless(server));
+        adapter.send(make_stopped_event()).await.unwrap();
+        assert!(matches!(
+            main.recv().await.unwrap(),
+            Some(Message::Event(_))
+        ));
+        let labels = Labels::Visible {
+            caller: Some("agent".into()),
+            reason: Some("inspect threads".into()),
+        };
+        let (a, abandoned) = root
+            .observe_call(CallKind::Threads, labels.clone(), false)
+            .unwrap();
+        let (b, returned) = root
+            .observe_call(CallKind::Threads, labels.clone(), true)
+            .unwrap();
+        let mut send = async |client: &ProxyClient| {
+            let pending = client
+                .send_message(Request::new(RequestCommand::Threads))
+                .await
+                .unwrap();
+            let Some(Message::Request(request)) = adapter.recv().await.unwrap() else {
+                panic!("missing request")
+            };
+            assert_eq!(request.seq, pending.seq);
+            pending
+        };
+        let first = send(&a).await;
+        let overridden = send(&b).await;
+        let wait_for_active = async |count| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut live = reader.latest().await;
+                while live.current.active.len() != count {
+                    assert!(!live.closed);
+                    live = reader.changed(&live).await;
+                }
+                assert!(!live.closed);
+            })
+            .await
+            .expect("active calls must update before proxy shutdown");
+        };
+        wait_for_active(2).await;
+        let live = reader.latest().await;
+        let active_labels: Vec<_> = live
+            .current
+            .active
+            .iter()
+            .filter_map(|entry| match &entry.observation {
+                Observation::Started { labels, .. } => Some(labels),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(active_labels, [&labels, &Labels::Withheld]);
+        drop(abandoned);
+        let last = send(&a.clone()).await;
+        let (_, unpolled) = root
+            .observe_call(CallKind::Status, Labels::Withheld, false)
+            .unwrap();
+        drop(async move { unpolled.finish(CallOutcome::Returned) });
+        let late_seq = first.seq;
+        drop(first);
+        adapter
+            .send(make_threads_response(overridden.seq))
+            .await
+            .unwrap();
+        overridden.response.await.unwrap();
+        returned.finish(CallOutcome::Returned);
+        wait_for_active(0).await;
+        let page = reader.after(&before.position, 100, 65536).await.unwrap();
+        let outcomes: Vec<_> = page
+            .iter()
+            .filter_map(|entry| match &entry.observation {
+                Observation::Finished { id, outcome } => Some((*id, *outcome)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (CallId(1), CallOutcome::Abandoned),
+                (CallId(3), CallOutcome::Abandoned),
+                (CallId(2), CallOutcome::Returned)
+            ]
+        );
+        adapter.send(make_threads_response(late_seq)).await.unwrap();
+        adapter.send(make_threads_response(last.seq)).await.unwrap();
+        last.response.await.unwrap();
+        drop((a, b, root, main, adapter));
+        task.await.unwrap().unwrap();
+        let mut snapshot = before.clone();
+        while !snapshot.closed {
+            snapshot = reader.changed(&snapshot).await;
+        }
+        let entries = reader.after(&before.position, 100, 65536).await.unwrap();
+        let calls: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.observation {
+                Observation::Dispatch {
+                    origin: Origin::Call { id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [CallId(1), CallId(2), CallId(1)]);
+        let replies: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.observation {
+                Observation::Reply { seq, evidence, .. } => {
+                    Some((*seq, matches!(evidence, Evidence::Read(_))))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            [(overridden.seq, false), (late_seq, true), (last.seq, true)]
+        );
+        assert!(snapshot.current.active.is_empty());
     }
 
     #[tokio::test]
@@ -1692,6 +1849,7 @@ mod tests {
     ) -> oneshot::Receiver<PendingReply> {
         let (result, reply) = oneshot::channel();
         tx.send(ProxyRequest {
+            origin: Origin::Secondary,
             client_id: ClientId::new("blocked"),
             request: Request::new(command),
             dispatch: Dispatch::WhileWaiting,
@@ -1965,9 +2123,9 @@ mod tests {
         let tracker = DebugSessionTracker::new("waiting".into(), DapperConfig::default(), None);
         let mut request = Request::new(RequestCommand::Threads);
         request.seq = Seq(1);
-        drop(replies.register(&tracker, &request));
+        drop(replies.register(&tracker, &request, Origin::Secondary));
         request.seq = Seq(2);
-        let _waiting = replies.register(&tracker, &request);
+        let _waiting = replies.register(&tracker, &request, Origin::Secondary);
 
         let inner = replies.locked();
         assert_eq!(
@@ -1994,14 +2152,14 @@ mod tests {
             thread_id: ThreadId(1),
             ..Default::default()
         }));
-        let (_, mut earlier) = replies.register(&tracker, &request);
+        let (_, mut earlier) = replies.register(&tracker, &request, Origin::Secondary);
         let Message::Event(event) = make_stopped_event() else {
             unreachable!()
         };
         let waiters = replies.track_event(&tracker, &event, MessageSource::Backend);
         assert!(tracker.is_stopped());
         request.seq = request.seq.next();
-        let (_, mut later) = replies.register(&tracker, &request);
+        let (_, mut later) = replies.register(&tracker, &request, Origin::Secondary);
         for waiter in waiters {
             waiter.send(event.clone()).unwrap();
         }
@@ -2020,7 +2178,11 @@ mod tests {
             None,
         );
         let replies = PendingReplies::default();
-        let (_, mut stop) = replies.register(&tracker, &Request::new(RequestCommand::Threads));
+        let (_, mut stop) = replies.register(
+            &tracker,
+            &Request::new(RequestCommand::Threads),
+            Origin::Secondary,
+        );
         let message = make_stopped_event();
         replies.route(&message, &tracker, MessageSource::EventChannel);
         assert_eq!(Message::Event(stop.try_recv().unwrap()), message);

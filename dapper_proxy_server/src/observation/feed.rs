@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use dapper_access::Policy;
 use dapper_session::SessionId;
+use dapper_session::observation::CallId;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc;
@@ -28,6 +29,7 @@ pub struct Reader(Arc<Shared>);
 
 pub struct Capture {
     pub policy: Policy,
+    next_call: AtomicU64,
     sender: mpsc::Sender<Input>,
     shared: Arc<Shared>,
     started: Instant,
@@ -140,10 +142,15 @@ impl Capture {
         tokio::spawn(shared.clone().consume(receiver));
         Self {
             policy,
+            next_call: AtomicU64::new(1),
             sender,
             shared,
             started: Instant::now(),
         }
+    }
+
+    pub(crate) fn next_call(&self) -> CallId {
+        CallId(self.next_call.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn reader(&self) -> Reader {

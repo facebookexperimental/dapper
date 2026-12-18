@@ -18,6 +18,7 @@ pub use backend::Backend;
 pub use client::ClientId;
 pub use client::PendingReply;
 pub use client::ProxyClient;
+pub use client::RequestTimedOutError;
 pub use dapper_event::ControlPlaneStatus;
 pub use dapper_event::DapperEvent;
 pub use debug_session_tracker::DebugSessionTracker;

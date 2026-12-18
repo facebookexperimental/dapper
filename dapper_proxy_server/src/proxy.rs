@@ -352,6 +352,13 @@ impl ProxyServer {
         }
     }
 
+    /// Opt in before creating any clients. A preexisting client would miss
+    /// call attribution, including whether a request used a policy override.
+    pub fn with_observation(mut self, policy: dapper_access::Policy) -> anyhow::Result<Self> {
+        self.debug_session_tracker.enable_observation(policy)?;
+        Ok(self)
+    }
+
     pub fn backend_activity(&self) -> BackendActivity {
         self.backend_activity.clone()
     }

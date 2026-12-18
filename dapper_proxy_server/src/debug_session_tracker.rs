@@ -21,6 +21,8 @@ use std::sync::PoisonError;
 pub use breakpoint_state::BreakpointDiff;
 pub(crate) use breakpoint_state::breakpoints_with_fallback;
 pub(crate) use breakpoint_state::resolved_source_path;
+use dapper_access::Operation;
+use dapper_access::Policy;
 use dapper_config::DapperConfig;
 use dapper_dap_protocol::capabilities::Capabilities;
 use dapper_dap_protocol::capabilities::apply_capabilities_event;
@@ -49,6 +51,8 @@ use tokio::sync::watch;
 use tracker_inner::DebugSessionTrackerInner;
 
 use crate::dapper_event::DapperEvent;
+use crate::observation::Capture;
+use crate::observation::Reader;
 use crate::stop_policy;
 
 fn requested_breakpoints(args: &SetBreakpointsArguments) -> Option<(&str, Vec<SourceBreakpoint>)> {
@@ -97,6 +101,7 @@ pub struct DebugSessionTracker {
     /// `None` when no sessions dir is available: session files are skipped
     /// (with a warning) and other-session discovery is empty.
     sessions: Option<SessionStore>,
+    pub(crate) capture: Option<Arc<Capture>>,
     inner: Arc<Mutex<DebugSessionTrackerInner>>,
     disconnect: watch::Sender<SessionDisconnect>,
     started_at: std::time::SystemTime,
@@ -135,9 +140,25 @@ impl DebugSessionTracker {
             config,
             sessions,
             inner,
+            capture: None,
             disconnect: watch::Sender::new(SessionDisconnect::NotSent),
             started_at: std::time::SystemTime::now(),
         }
+    }
+
+    pub(crate) fn enable_observation(&mut self, policy: Policy) -> anyhow::Result<()> {
+        policy.check("watch", Operation::Inspect.into())?;
+        anyhow::ensure!(
+            self.capture.is_none() && Arc::get_mut(&mut self.inner).is_some(),
+            "enable observation once, before creating proxy clients"
+        );
+        self.capture = Some(Arc::new(Capture::start(self.session_id.clone(), policy)));
+        Ok(())
+    }
+
+    /// Unlike `response_context`, a read never drains the agent's output.
+    pub fn observation_reader(&self) -> Option<Reader> {
+        self.capture.as_deref().map(Capture::reader)
     }
 
     /// When the debug session began.
@@ -632,6 +653,27 @@ mod tests {
 
     fn test_tracker() -> DebugSessionTracker {
         test_tracker_with_id("test-session".into())
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_opt_in_with_inspect_creates_a_reader() {
+        let mut tracker = test_tracker();
+        assert!(tracker.observation_reader().is_none());
+        assert!(tracker.enable_observation(Policy::from_grants([])).is_err());
+        let earlier_client = tracker.clone();
+        assert!(tracker.enable_observation(Policy::UNRESTRICTED).is_err());
+        assert!(earlier_client.observation_reader().is_none());
+        drop(earlier_client);
+        assert!(tracker.observation_reader().is_none());
+        let structure = Policy::from_grants(["inspect".parse().unwrap()]);
+        tracker.enable_observation(structure).unwrap();
+        let reader = tracker.clone().observation_reader().unwrap();
+        assert!(tracker.enable_observation(Policy::UNRESTRICTED).is_err());
+        assert_eq!(tracker.capture.as_ref().unwrap().policy, structure);
+        let initial = reader.latest().await;
+        assert_eq!(initial.position.session.as_str(), "test-session");
+        drop(tracker);
+        assert!(reader.changed(&initial).await.closed);
     }
 
     #[test]

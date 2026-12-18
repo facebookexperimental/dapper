@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use dapper_access::Policy;
 use dapper_session::SessionId;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
@@ -25,8 +26,8 @@ use super::history::ReadError;
 #[derive(Clone)]
 pub struct Reader(Arc<Shared>);
 
-#[derive(Clone)]
 pub struct Capture {
+    pub policy: Policy,
     sender: mpsc::Sender<Input>,
     shared: Arc<Shared>,
     started: Instant,
@@ -104,14 +105,23 @@ struct Input {
     observation: Observation,
 }
 
+// Never include captured labels or program data in tracker diagnostics.
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Capture {
     /// Start only for opted-in debug sessions. The last producer closing drains
     /// at most one bounded queue; readers cannot keep the worker alive.
-    pub fn start(session: SessionId) -> Self {
-        Self::with_capacity(session, 128)
+    pub fn start(session: SessionId, policy: Policy) -> Self {
+        Self::with_capacity(session, policy, 128)
     }
 
-    fn with_capacity(session: SessionId, capacity: usize) -> Self {
+    fn with_capacity(session: SessionId, policy: Policy, capacity: usize) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
         let shared = Arc::new(Shared {
             view: RwLock::new(View {
@@ -129,6 +139,7 @@ impl Capture {
         });
         tokio::spawn(shared.clone().consume(receiver));
         Self {
+            policy,
             sender,
             shared,
             started: Instant::now(),
@@ -317,7 +328,7 @@ mod tests {
     }
 
     fn single_slot() -> (Capture, Reader) {
-        let producer = Capture::with_capacity(SessionId::generate(), 1);
+        let producer = Capture::with_capacity(SessionId::generate(), Policy::UNRESTRICTED, 1);
         let reader = producer.reader();
         (producer, reader)
     }
@@ -463,7 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn readers_do_not_own_producers_or_advance_one_another() {
-        let producer = Capture::start(SessionId::generate());
+        let producer = Capture::start(SessionId::generate(), Policy::UNRESTRICTED);
         let reader = producer.reader();
         let initial = reader.latest().await;
         producer.publish(start(1));

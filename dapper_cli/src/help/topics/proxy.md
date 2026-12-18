@@ -57,6 +57,12 @@ Config keys are **camelCase** (the schema is `dapper_session::DebugSessionConfig
 
 `spawnConfig.type` is the *transport* (`stdio` / `tcp` / `uds`), not the language; the adapter in `cmd` must already be installed (e.g. `pip install debugpy`). Use `"console": "internalConsole"` for headless runs — `integratedTerminal` relies on a `runInTerminal` client capability the headless driver does not advertise. Fields inside `debugRequest` (other than `request`) pass through verbatim as DAP arguments, mirroring an IDE `launch.json`.
 
+### Passive observation
+
+Set `"watch": true` at the top level of a `from-config` file to retain recent observations in memory for this debug session. The default is `false`. Auto-spawned children do not inherit it.
+
+The proxy requires a `debugRequest` (headless mode) and the ordinary `inspect` grant before connecting to the adapter. An override token cannot enable observation. Without `read_values`, caller labels, reasons and program text are withheld. The reader is available in-process only. This option does not open a listener or write a recording.
+
 ## Access policies
 
 By default, any caller of the control plane, `{{program}} debug` or an MCP server, may do anything with the session. `--allow` limits callers to the presets and operations it names, comma-separated or repeated. A session config's `access` takes the same list, as `"access": {"allow": ["standard", "read_memory"]}`; set one or the other, since setting both refuses to start.

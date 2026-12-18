@@ -11,6 +11,7 @@ use anyhow::Context;
 use clap::Parser;
 use clap::Subcommand;
 use dapper_access::Grant;
+use dapper_access::Operation;
 use dapper_access::OverrideToken;
 use dapper_access::operation_names;
 use dapper_config::DapperConfig;
@@ -194,6 +195,17 @@ fn with_allow_list(
     Ok(config)
 }
 
+fn configure_observation(
+    proxy: ProxyServer,
+    session: &DebugSessionConfig,
+) -> anyhow::Result<ProxyServer> {
+    if session.watch {
+        proxy.with_observation(session.policy())
+    } else {
+        Ok(proxy)
+    }
+}
+
 async fn create_backend(spawn_config: &SpawnConfig) -> anyhow::Result<Backend> {
     match spawn_config {
         SpawnConfig::Stdio(cfg) => {
@@ -249,7 +261,15 @@ impl Proxy {
 
         let session_config = with_allow_list(self.backend.into_session_config()?, self.allow)?;
         tracing::debug!("Session config: {:?}", session_config);
+        let is_headless = session_config.debug_request.is_some();
         let policy = session_config.policy();
+        if session_config.watch {
+            anyhow::ensure!(
+                is_headless,
+                "`watch` requires a headless session with `debugRequest`"
+            );
+            policy.check("watch", Operation::Inspect.into())?;
+        }
         if session_config.access.is_some() {
             tracing::info!(
                 allowed = %operation_names(&policy.allowed()),
@@ -267,9 +287,7 @@ impl Proxy {
         {
             Some(token)
         } else {
-            session_config
-                .debug_request
-                .is_some()
+            is_headless
                 .then(OverrideToken::generate)
                 .transpose()
                 .context("Failed to make an override token")?
@@ -287,6 +305,7 @@ impl Proxy {
             session_id.clone(),
             self.parent_session_id.clone(),
         );
+        let proxy_server = configure_observation(proxy_server, &session_config)?;
         let control_client = proxy_server.create_client(ClientId::new("control-plane"));
 
         #[cfg(unix)]
@@ -301,7 +320,6 @@ impl Proxy {
         // Create DAP client based on mode:
         // - Headless mode (debug_request present): use in-memory channel with SessionInitializer
         // - Normal mode: use TCP server or stdio for external IDE client
-        let is_headless = session_config.debug_request.is_some();
         let (dap_client, mut initializer_handle) = if is_headless {
             // Headless mode: create in-memory channel pair
             tracing::info!("Running in headless mode (no external DAP client)");
@@ -676,6 +694,94 @@ mod tests {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4711),
             }))
             .build()
+    }
+
+    async fn run_with_missing_adapter(mut config: serde_json::Value, allow: &str) -> anyhow::Error {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        config["spawnConfig"] = serde_json::json!({
+            "type": "stdio", "cmd": dir.path().join("missing-adapter")
+        });
+        tokio::fs::write(&path, config.to_string()).await.unwrap();
+        let proxy = Proxy::try_parse_from([
+            "proxy",
+            "--allow",
+            allow,
+            "from-config",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        proxy
+            .run(
+                &SessionId::from("watch-test"),
+                DapperConfig::default(),
+                Reentry::Standalone,
+            )
+            .await
+            .expect_err("the adapter does not exist")
+    }
+
+    fn assert_adapter_spawn_attempted(error: anyhow::Error) {
+        let error = error
+            .downcast::<std::io::Error>()
+            .expect("expected a missing adapter");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn the_first_client_sees_a_reader_only_for_an_opted_in_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for watch in [false, true] {
+            let session: DebugSessionConfig = serde_json::from_value(serde_json::json!({
+                "spawnConfig": {"type":"tcp", "addr": listener.local_addr().unwrap()},
+                "debugRequest": { "request":"attach" },
+                "watch": watch,
+            }))
+            .unwrap();
+            let backend = create_backend(&session.spawn_config).await.unwrap();
+            let server = ProxyServer::new(
+                backend,
+                DapperConfig::default(),
+                None,
+                SessionId::generate(),
+                None,
+            );
+            let client = configure_observation(server, &session)
+                .unwrap()
+                .create_client(ClientId::new("control-plane"));
+            assert_eq!(
+                client
+                    .debug_session_tracker()
+                    .observation_reader()
+                    .is_some(),
+                watch
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_requires_a_headless_session_before_starting_the_adapter() {
+        let error = run_with_missing_adapter(serde_json::json!({"watch": true}), "full").await;
+        assert!(error.to_string().contains("debugRequest"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn watch_requires_inspect_but_not_read_values() {
+        let config = serde_json::json!({"watch": true, "debugRequest": {"request": "attach"}});
+        let error = run_with_missing_adapter(config.clone(), "read_values").await;
+        assert!(
+            error.to_string().contains("`watch` needs inspect"),
+            "{error:#}"
+        );
+
+        let error = run_with_missing_adapter(config, "structure").await;
+        assert_adapter_spawn_attempted(error);
+    }
+
+    #[tokio::test]
+    async fn watch_off_needs_neither_headless_mode_nor_inspect() {
+        let error = run_with_missing_adapter(serde_json::json!({"watch": false}), "stop").await;
+        assert_adapter_spawn_attempted(error);
     }
 
     #[test]

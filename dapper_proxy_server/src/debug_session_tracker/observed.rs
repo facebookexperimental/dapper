@@ -357,6 +357,7 @@ impl Observed {
         state: &ExecutionState,
         request: &dap::Request,
         origin: Origin,
+        expected_parent: Option<Seq>,
     ) -> Observation {
         let seq = request.seq;
         let command = Command::from(&request.command);
@@ -413,7 +414,7 @@ impl Observed {
             && self.mutations_clear()
             && self.policy.allowed().is_superset(needed)
             && !matches!(origin, Origin::Call { overridden, .. } if overridden)
-            && let Some(pending) = self.pending_read(state, request)
+            && let Some(pending) = self.pending_read(state, request, expected_parent)
         {
             self.pending.insert(seq, pending);
         }
@@ -426,11 +427,19 @@ impl Observed {
         }
     }
 
-    fn pending_read(&self, state: &ExecutionState, request: &dap::Request) -> Option<Pending> {
+    fn pending_read(
+        &self,
+        state: &ExecutionState,
+        request: &dap::Request,
+        expected_parent: Option<Seq>,
+    ) -> Option<Pending> {
         let Some(read) = ReadRequest::from_command(&request.command) else {
             return Some(Pending::Other);
         };
         let (target, parent) = self.lineage.resolve(&read)?;
+        if expected_parent.is_some() && expected_parent != parent {
+            return None;
+        }
         Some(Pending::Read {
             request: read,
             stamp: state.dispatch_stamp(target),

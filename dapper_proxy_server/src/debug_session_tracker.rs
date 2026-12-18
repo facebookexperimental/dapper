@@ -254,10 +254,15 @@ impl DebugSessionTracker {
     }
 
     pub(crate) fn track_execution_request_to_backend(&self, request: &Request) {
-        self.track_dispatch(request, Origin::Main);
+        self.track_dispatch(request, Origin::Main, None);
     }
 
-    pub(crate) fn track_dispatch(&self, request: &Request, origin: Origin) {
+    pub(crate) fn track_dispatch(
+        &self,
+        request: &Request,
+        origin: Origin,
+        expected_parent: Option<Seq>,
+    ) {
         if Self::ends_session(request) {
             self.disconnect.send_if_modified(|disconnect| {
                 let first = *disconnect == SessionDisconnect::NotSent;
@@ -270,7 +275,12 @@ impl DebugSessionTracker {
         self.with_inner(|inner| {
             inner.execution_state.track_request(request);
             if let (Some(capture), Some(observed)) = (&self.capture, &mut inner.observed) {
-                capture.publish(observed.dispatch(&inner.execution_state, request, origin));
+                capture.publish(observed.dispatch(
+                    &inner.execution_state,
+                    request,
+                    origin,
+                    expected_parent,
+                ));
             }
         });
     }

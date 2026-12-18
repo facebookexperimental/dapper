@@ -167,6 +167,7 @@ impl PendingReplies {
         tracker: &DebugSessionTracker,
         request: &dap::Request,
         origin: Origin,
+        expected_parent: Option<Seq>,
     ) -> (
         oneshot::Receiver<dap::Response>,
         oneshot::Receiver<dap::Event>,
@@ -178,7 +179,7 @@ impl PendingReplies {
         // waiter for every request.
         inner.responses.retain(|_, waiter| !waiter.is_closed());
         inner.stops.retain(|waiter| !waiter.is_closed());
-        tracker.track_dispatch(request, origin);
+        tracker.track_dispatch(request, origin, expected_parent);
         inner.responses.insert(BackendSeq(request.seq), response_tx);
         inner.stops.push(stop_tx);
         (response, stop)
@@ -483,6 +484,7 @@ impl ProxyServer {
     ) -> anyhow::Result<()> {
         while let Some(ProxyRequest {
             origin,
+            expected_parent,
             client_id,
             mut request,
             dispatch,
@@ -509,7 +511,7 @@ impl ProxyServer {
             // user-specified seq) through this path without translation. See
             // the doc on `translate_cancel` for the matching invariant.
             let (response, stop) =
-                pending_replies.register(&debug_session_tracker, &request, origin);
+                pending_replies.register(&debug_session_tracker, &request, origin, expected_parent);
             let msg: Message = request.into();
             debug_session_tracker.track_message_from_client(&msg, ClientType::Secondary);
             tracing::trace!(target: "dap", source = %MessageSource::ControlPlane, message = ?msg);
@@ -1850,6 +1852,7 @@ mod tests {
         let (result, reply) = oneshot::channel();
         tx.send(ProxyRequest {
             origin: Origin::Secondary,
+            expected_parent: None,
             client_id: ClientId::new("blocked"),
             request: Request::new(command),
             dispatch: Dispatch::WhileWaiting,
@@ -2123,9 +2126,9 @@ mod tests {
         let tracker = DebugSessionTracker::new("waiting".into(), DapperConfig::default(), None);
         let mut request = Request::new(RequestCommand::Threads);
         request.seq = Seq(1);
-        drop(replies.register(&tracker, &request, Origin::Secondary));
+        drop(replies.register(&tracker, &request, Origin::Secondary, None));
         request.seq = Seq(2);
-        let _waiting = replies.register(&tracker, &request, Origin::Secondary);
+        let _waiting = replies.register(&tracker, &request, Origin::Secondary, None);
 
         let inner = replies.locked();
         assert_eq!(
@@ -2152,14 +2155,14 @@ mod tests {
             thread_id: ThreadId(1),
             ..Default::default()
         }));
-        let (_, mut earlier) = replies.register(&tracker, &request, Origin::Secondary);
+        let (_, mut earlier) = replies.register(&tracker, &request, Origin::Secondary, None);
         let Message::Event(event) = make_stopped_event() else {
             unreachable!()
         };
         let waiters = replies.track_event(&tracker, &event, MessageSource::Backend);
         assert!(tracker.is_stopped());
         request.seq = request.seq.next();
-        let (_, mut later) = replies.register(&tracker, &request, Origin::Secondary);
+        let (_, mut later) = replies.register(&tracker, &request, Origin::Secondary, None);
         for waiter in waiters {
             waiter.send(event.clone()).unwrap();
         }
@@ -2182,6 +2185,7 @@ mod tests {
             &tracker,
             &Request::new(RequestCommand::Threads),
             Origin::Secondary,
+            None,
         );
         let message = make_stopped_event();
         replies.route(&message, &tracker, MessageSource::EventChannel);

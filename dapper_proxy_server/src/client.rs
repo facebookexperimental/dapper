@@ -89,6 +89,7 @@ pub(crate) enum Dispatch {
 
 pub struct ProxyRequest {
     pub(crate) origin: Origin,
+    pub(crate) expected_parent: Option<Seq>,
     pub(crate) client_id: ClientId,
     pub(crate) request: dap::Request,
     pub(crate) dispatch: Dispatch,
@@ -225,18 +226,20 @@ impl ProxyClient {
 
 impl ProxyClient {
     pub async fn send_message(&self, request: dap::Request) -> anyhow::Result<PendingReply> {
-        self.send(request, Dispatch::WhileWaiting).await
+        self.send(request, Dispatch::WhileWaiting, None).await
     }
 
     async fn send(
         &self,
         request: dap::Request,
         dispatch: Dispatch,
+        expected_parent: Option<Seq>,
     ) -> anyhow::Result<PendingReply> {
         let (result, result_receiver) = oneshot::channel();
         self.to_server
             .send(ProxyRequest {
                 origin: self.origin,
+                expected_parent,
                 client_id: self.id.clone(),
                 request,
                 dispatch,
@@ -272,12 +275,14 @@ impl ProxyClient {
     async fn round_trip(
         &self,
         request: dap::Request,
+        expected_parent: Option<Seq>,
     ) -> anyhow::Result<(dap::Response, oneshot::Receiver<dap::Event>)> {
         let timeout = match request.command {
             RequestCommand::Evaluate(_) => self.config.request.evaluate_timeout(),
             _ => self.config.request.timeout(),
         };
-        self.round_trip_within(request, timeout, None).await
+        self.round_trip_within(request, timeout, None, expected_parent)
+            .await
     }
 
     /// [`round_trip`](Self::round_trip) with an explicit bound; `None` waits
@@ -287,6 +292,7 @@ impl ProxyClient {
         request: dap::Request,
         timeout: Option<std::time::Duration>,
         update_lock: Option<&Mutex<()>>,
+        expected_parent: Option<Seq>,
     ) -> anyhow::Result<(dap::Response, oneshot::Receiver<dap::Event>)> {
         let command = request.command_name().to_owned();
         let is_cancel = matches!(request.command, RequestCommand::Cancel(_));
@@ -302,7 +308,9 @@ impl ProxyClient {
                 seq,
                 response,
                 stop,
-            } = self.send_message(request).await?;
+            } = self
+                .send(request, Dispatch::WhileWaiting, expected_parent)
+                .await?;
             let _ = sent_seq.set(seq);
             let response = response
                 .await
@@ -352,7 +360,7 @@ impl ProxyClient {
             request_id: Some(seq.as_i64()),
             ..Default::default()
         })));
-        let handoff = self.send(cancel, Dispatch::TimeoutCleanup);
+        let handoff = self.send(cancel, Dispatch::TimeoutCleanup, None);
         match tokio::time::timeout(CANCEL_SEND_TIMEOUT, handoff).await {
             Ok(Ok(_)) => TimeoutCancel::Sent,
             Ok(Err(error)) => {
@@ -375,15 +383,31 @@ impl ProxyClient {
     where
         B: TryFrom<ResponseBody, Error = ResponseBodyMismatch>,
     {
+        let (_, body) = self.round_trip_body_from(request, None).await?;
+        Ok(body)
+    }
+
+    async fn round_trip_body_from<B>(
+        &self,
+        request: dap::Request,
+        expected_parent: Option<Seq>,
+    ) -> anyhow::Result<(Seq, B)>
+    where
+        B: TryFrom<ResponseBody, Error = ResponseBodyMismatch>,
+    {
         let expected = request.command_name().to_owned();
-        let (response, _) = self.round_trip(request).await?;
-        response.body.try_into().map_err(|e: ResponseBodyMismatch| {
-            anyhow::anyhow!(
-                "Unexpected response body for {}: got `{}`",
-                expected,
-                e.input.command_name()
-            )
-        })
+        let (response, _) = self.round_trip(request, expected_parent).await?;
+        let body = response
+            .body
+            .try_into()
+            .map_err(|e: ResponseBodyMismatch| {
+                anyhow::anyhow!(
+                    "Unexpected response body for {}: got `{}`",
+                    expected,
+                    e.input.command_name()
+                )
+            })?;
+        Ok((response.request_seq, body))
     }
 
     pub async fn evaluate(
@@ -454,7 +478,9 @@ impl ProxyClient {
             ..Default::default()
         }));
 
-        let body: StackTraceResponseBody = self.round_trip_body(request).await?;
+        let (stack_seq, body) = self
+            .round_trip_body_from::<StackTraceResponseBody>(request, None)
+            .await?;
         let all_frames = body.stack_frames;
 
         let (frames_to_show, has_more_frames) =
@@ -466,7 +492,9 @@ impl ProxyClient {
             && self.config.stack_trace.expand_scopes
             && let Some(first_frame) = stack_frames.first()
         {
-            self.scopes(first_frame.id, expansion).await.ok()
+            self.scopes_from(first_frame.id, expansion, Some(stack_seq))
+                .await
+                .ok()
         } else {
             None
         };
@@ -486,12 +514,23 @@ impl ProxyClient {
         frame_id: FrameId,
         expansion: Expansion,
     ) -> anyhow::Result<dapper_session::ScopesResult> {
+        self.scopes_from(frame_id, expansion, None).await
+    }
+
+    async fn scopes_from(
+        &self,
+        frame_id: FrameId,
+        expansion: Expansion,
+        expected_parent: Option<Seq>,
+    ) -> anyhow::Result<dapper_session::ScopesResult> {
         let request = dap::Request::new(RequestCommand::Scopes(ScopesArguments {
             frame_id,
             ..Default::default()
         }));
 
-        let body: ScopesResponseBody = self.round_trip_body(request).await?;
+        let (scopes_seq, body) = self
+            .round_trip_body_from::<ScopesResponseBody>(request, expected_parent)
+            .await?;
         let scopes = body.scopes;
 
         let (locals, locals_reference) = if expansion.locals && self.config.scopes.expand_locals {
@@ -501,7 +540,7 @@ impl ProxyClient {
 
             match locals_scope {
                 Some(scope) => self
-                    .variables(scope.variables_reference)
+                    .variables_from(scope.variables_reference, Some(scopes_seq))
                     .await
                     .ok()
                     .map(|r| (r.variables, r.variables_reference))
@@ -525,12 +564,22 @@ impl ProxyClient {
         &self,
         variables_reference: VariablesReference,
     ) -> anyhow::Result<dapper_session::VariablesResult> {
+        self.variables_from(variables_reference, None).await
+    }
+
+    async fn variables_from(
+        &self,
+        variables_reference: VariablesReference,
+        expected_parent: Option<Seq>,
+    ) -> anyhow::Result<dapper_session::VariablesResult> {
         let request = dap::Request::new(RequestCommand::Variables(VariablesArguments {
             variables_reference,
             ..Default::default()
         }));
 
-        let body: VariablesResponseBody = self.round_trip_body(request).await?;
+        let (_, body) = self
+            .round_trip_body_from::<VariablesResponseBody>(request, expected_parent)
+            .await?;
 
         Ok(dapper_session::VariablesResult {
             variables: body.variables,
@@ -622,7 +671,7 @@ impl ProxyClient {
             navigation_type.to_request_command(thread_id, effective_single_thread),
         );
 
-        let (_, stop) = self.round_trip(request).await?;
+        let (_, stop) = self.round_trip(request, None).await?;
 
         let (timeout, timeout_seconds) = match navigation_type {
             NavigationType::Pause => (
@@ -836,7 +885,7 @@ impl ProxyClient {
         let (request, effective) =
             build_set_exception_breakpoints_request(&merged_vec, Some(&caps));
 
-        self.round_trip(request).await?;
+        self.round_trip(request, None).await?;
 
         Ok(SetExceptionBreakpointsResult {
             installed: effective,
@@ -867,7 +916,7 @@ impl ProxyClient {
             _ => None,
         };
         let (response, stop) = self
-            .round_trip_within(dap::Request::new(command), Some(timeout), update_lock)
+            .round_trip_within(dap::Request::new(command), Some(timeout), update_lock, None)
             .await?;
         let body = response.body;
 
@@ -1706,8 +1755,15 @@ mod tests {
     ) -> tokio::task::JoinHandle<Vec<String>> {
         tokio::spawn(async move {
             let mut commands = Vec::new();
+            let mut expected_parent = None;
             while let Some(req) = rx.recv().await {
                 let dap_req = &req.request;
+                assert_eq!(req.expected_parent, expected_parent);
+                let seq = Seq(100 + commands.len() as i64);
+                expected_parent = match dap_req.command {
+                    RequestCommand::StackTrace(_) | RequestCommand::Scopes(_) => Some(seq),
+                    _ => None,
+                };
                 let body = match &dap_req.command {
                     RequestCommand::Threads => ResponseBody::Threads(ThreadsResponseBody {
                         threads: vec![Thread {
@@ -1748,7 +1804,7 @@ mod tests {
                 };
                 commands.push(dap_req.command_name().to_owned());
 
-                let _ = req.result.send(answered(dap_req.seq, body));
+                let _ = req.result.send(answered(seq, body));
             }
             commands
         })

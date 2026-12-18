@@ -86,6 +86,43 @@ fn descendants_follow_backend_sequences_on_a_partial_stop() {
 }
 
 #[test]
+fn automatic_expansion_cannot_follow_reissued_handles_after_a_stop() {
+    let mut tracker = Tracker::stopped(Policy::UNRESTRICTED);
+    tracker.dispatch(1, stack(1));
+    tracker.reply(1, frames([7]));
+    tracker.dispatch(2, scopes(7));
+    tracker.reply(2, scope(8));
+    tracker.event(EventKind::Continued(Default::default()));
+    tracker.event(EventKind::Stopped(StoppedEventBody {
+        thread_id: Some(ThreadId(2)),
+        reason: StoppedReason::Breakpoint,
+        ..Default::default()
+    }));
+    tracker.dispatch(3, stack(2));
+    tracker.reply(3, frames([7]));
+    tracker.dispatch(4, scopes(7));
+    assert_eq!(parent(tracker.reply(4, scope(8))), Some(Seq(3)));
+
+    let mut expand = |seq, command, issuer, body| {
+        let request = dap::Request {
+            seq: Seq(seq),
+            command,
+        };
+        tracker.observed.dispatch(
+            &tracker.state,
+            &request,
+            Origin::Secondary,
+            Some(Seq(issuer)),
+        );
+        tracker.reply(seq, body)
+    };
+    assert_eq!(expand(5, scopes(7), 1, scope(9)), Evidence::Uncertain);
+    assert_eq!(expand(6, variables(8), 2, child(0)), Evidence::Uncertain);
+    assert_eq!(parent(expand(7, variables(8), 4, child(0))), Some(Seq(4)));
+    assert_eq!(parent(expand(8, scopes(7), 3, scope(10))), Some(Seq(3)));
+}
+
+#[test]
 fn a_parent_must_be_known_at_dispatch_and_still_unique_at_reply() {
     let mut tracker = Tracker::stopped(Policy::UNRESTRICTED);
     tracker.dispatch(1, stack(1));

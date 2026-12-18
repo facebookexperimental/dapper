@@ -75,7 +75,8 @@ impl Tracker {
             command,
         };
         self.state.track_request(&request);
-        self.observed.dispatch(&self.state, &request, Origin::Main)
+        self.observed
+            .dispatch(&self.state, &request, Origin::Main, None)
     }
 
     fn answer(&mut self, seq: i64, body: ResponseBody, success: bool) -> Observation {
@@ -193,6 +194,7 @@ fn policy_applies_even_to_main_client_and_overridden_requests() {
             id: CallId(1),
             overridden: true,
         },
+        None,
     );
     assert_eq!(tracker.reply(2, threads()), Evidence::Uncertain);
     let mut denied = Tracker::stopped(Policy::from_grants([]));

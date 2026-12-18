@@ -4,7 +4,6 @@
 // LICENSE file in the root directory of this source tree.
 
 use std::error::Error as _;
-use std::future::Future;
 use std::result::Result;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -255,6 +254,20 @@ impl<T> DapperControlPlaneHandler<T> {
     }
 }
 
+impl<T: DapperControlPlane> DapperControlPlaneHandler<T> {
+    async fn to_tonic<M, R>(
+        &self,
+        request: Request<M>,
+        run: impl AsyncFnOnce(&Enforced<T>, M) -> anyhow::Result<R>,
+    ) -> Result<Response<R>, Status> {
+        let plane = self.control_plane(&request);
+        run(plane, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(|error| error_status(&error))
+    }
+}
+
 #[async_trait::async_trait]
 impl<T> dapper_control_plane_server::DapperControlPlane for DapperControlPlaneHandler<T>
 where
@@ -264,14 +277,13 @@ where
         &self,
         request: Request<EvalRequest>,
     ) -> Result<Response<EvalResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let EvalRequest {
                 command,
                 frame_id,
                 context,
-            } = request.into_inner();
-            let response = control_plane
+            } = req;
+            let response = plane
                 .eval_repl(
                     &command,
                     frame_id.map(Into::into),
@@ -284,9 +296,8 @@ where
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
-            control_plane.stop().await?;
+        self.to_tonic(request, async |plane, _| {
+            plane.stop().await?;
             Ok(StopResponse {})
         })
         .await
@@ -296,12 +307,9 @@ where
         &self,
         request: Request<ThreadsRequest>,
     ) -> Result<Response<ThreadsResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
-            let ThreadsRequest { expansion } = request.into_inner();
-            let cp_result = control_plane
-                .threads(expansion_from_proto(expansion))
-                .await?;
+        self.to_tonic(request, async |plane, req| {
+            let ThreadsRequest { expansion } = req;
+            let cp_result = plane.threads(expansion_from_proto(expansion)).await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
             Ok(ThreadsResponse {
                 result_json,
@@ -315,15 +323,14 @@ where
         &self,
         request: Request<StackTraceRequest>,
     ) -> Result<Response<StackTraceResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let StackTraceRequest {
                 thread_id,
                 start_frame,
                 levels,
                 expansion,
-            } = request.into_inner();
-            let cp_result = control_plane
+            } = req;
+            let cp_result = plane
                 .stack_trace(
                     thread_id.into(),
                     start_frame,
@@ -344,13 +351,12 @@ where
         &self,
         request: Request<ScopesRequest>,
     ) -> Result<Response<ScopesResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let ScopesRequest {
                 frame_id,
                 expansion,
-            } = request.into_inner();
-            let cp_result = control_plane
+            } = req;
+            let cp_result = plane
                 .scopes(frame_id.into(), expansion_from_proto(expansion))
                 .await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
@@ -366,12 +372,11 @@ where
         &self,
         request: Request<VariablesRequest>,
     ) -> Result<Response<VariablesResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let VariablesRequest {
                 variables_reference,
-            } = request.into_inner();
-            let cp_result = control_plane.variables(variables_reference.into()).await?;
+            } = req;
+            let cp_result = plane.variables(variables_reference.into()).await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
             Ok(VariablesResponse {
                 result_json,
@@ -384,17 +389,16 @@ where
         &self,
         request: Request<NavigateRequest>,
     ) -> Result<Response<NavigateResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let NavigateRequest {
                 thread_id,
                 navigation_type,
                 single_thread,
-            } = request.into_inner();
+            } = req;
             let navigation_type_enum = NavigationType::try_from(navigation_type)
                 .map(navigation_type_from_proto)
                 .context("Invalid navigation type")?;
-            let cp_result = control_plane
+            let cp_result = plane
                 .navigate(navigation_type_enum, thread_id.into(), single_thread)
                 .await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
@@ -410,14 +414,13 @@ where
         &self,
         request: Request<SetVariableRequest>,
     ) -> Result<Response<SetVariableResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let SetVariableRequest {
                 variables_reference,
                 name,
                 value,
-            } = request.into_inner();
-            let cp_result = control_plane
+            } = req;
+            let cp_result = plane
                 .set_variable(variables_reference.into(), &name, &value)
                 .await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
@@ -433,13 +436,12 @@ where
         &self,
         request: Request<SetBreakpointsRequest>,
     ) -> Result<Response<SetBreakpointsResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let SetBreakpointsRequest {
                 source_path,
                 clear_existing,
                 breakpoints,
-            } = request.into_inner();
+            } = req;
             let breakpoint_specs: Vec<SourceBreakpoint> = breakpoints
                 .into_iter()
                 .map(|bp| SourceBreakpoint {
@@ -451,7 +453,7 @@ where
                     mode: bp.mode,
                 })
                 .collect();
-            let cp_result = control_plane
+            let cp_result = plane
                 .set_breakpoints(&source_path, clear_existing, &breakpoint_specs)
                 .await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
@@ -467,13 +469,12 @@ where
         &self,
         request: Request<SetExceptionBreakpointsRequest>,
     ) -> Result<Response<SetExceptionBreakpointsResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let SetExceptionBreakpointsRequest {
                 filters,
                 clear_existing,
-            } = request.into_inner();
-            let cp_result = control_plane
+            } = req;
+            let cp_result = plane
                 .set_exception_breakpoints(&filters, clear_existing)
                 .await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
@@ -489,14 +490,13 @@ where
         &self,
         request: Request<RawDapRequest>,
     ) -> Result<Response<RawDapResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
+        self.to_tonic(request, async |plane, req| {
             let RawDapRequest {
                 command,
                 arguments_json,
                 wait_for_event,
                 timeout_seconds,
-            } = request.into_inner();
+            } = req;
 
             let arguments: Option<serde_json::Value> = if arguments_json.is_empty() {
                 None
@@ -504,7 +504,7 @@ where
                 Some(serde_json::from_str(&arguments_json).context("Invalid JSON arguments")?)
             };
 
-            match control_plane
+            match plane
                 .send_dap_request(
                     RequestCommand::from_raw(&command, arguments),
                     wait_for_event,
@@ -538,9 +538,8 @@ where
         &self,
         request: Request<CapabilitiesRequest>,
     ) -> Result<Response<CapabilitiesResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
-            let result = control_plane.capabilities().await?;
+        self.to_tonic(request, async |plane, _| {
+            let result = plane.capabilities().await?;
             // Dual-write while older clients are still deployed: they only read
             // `capabilities_json`, and treat empty as "not yet available". Stop
             // populating it once every deployed dapper reads `result_json`.
@@ -562,9 +561,8 @@ where
         &self,
         request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        to_tonic(async {
-            let control_plane = self.control_plane(&request);
-            let cp_result = control_plane.status().await?;
+        self.to_tonic(request, async |plane, _| {
+            let cp_result = plane.status().await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
             Ok(StatusResponse {
                 result_json,
@@ -640,16 +638,6 @@ pub struct RejectedByDebugger(String);
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct DeniedByAccessPolicy(String);
-
-async fn to_tonic<F, T>(fut: F) -> Result<tonic::Response<T>, tonic::Status>
-where
-    F: Future<Output = anyhow::Result<T>>,
-{
-    match fut.await {
-        Ok(r) => Ok(tonic::Response::new(r)),
-        Err(e) => Err(error_status(&e)),
-    }
-}
 
 const MAX_STATUS_MESSAGE_BYTES: usize = 8 * 1024;
 const STATUS_TRUNCATION_SUFFIX: &str = "...";

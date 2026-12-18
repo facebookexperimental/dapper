@@ -60,6 +60,8 @@ use dapper_session::ScopeId;
 use dapper_session::SessionId;
 use dapper_session::SessionInfo;
 use dapper_session::SessionStore;
+use dapper_session::observation::CallKind;
+use dapper_session::observation::CallOutcome;
 use dapper_tracing::events::TelemetryEvent;
 use strum::EnumString;
 use strum::IntoStaticStr;
@@ -82,6 +84,8 @@ use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 use tonic::transport::Server;
 
+use crate::CallGuard;
+use crate::CallInfo;
 use crate::ControlPlaneResult;
 use crate::enforced::Enforced;
 use crate::protocol::DapperControlPlane;
@@ -254,15 +258,87 @@ impl<T> DapperControlPlaneHandler<T> {
     }
 }
 
+struct ObservedCall {
+    guard: CallGuard,
+    outcome: CallOutcome,
+}
+
+impl ObservedCall {
+    fn start<T: DapperControlPlane>(
+        plane: &Enforced<T>,
+        kind: CallKind,
+        metadata: &MetadataMap,
+    ) -> Option<(Enforced<T>, Self)> {
+        if !plane.inner.observation_enabled() {
+            return None;
+        }
+        let labels = if kind.allows_labels(plane.policy, plane.overridden) {
+            let info = CallInfo::from_metadata(metadata);
+            kind.labels(
+                plane.policy,
+                plane.overridden,
+                info.caller.as_deref(),
+                info.reason.as_deref(),
+            )
+        } else {
+            dapper_session::observation::Labels::Withheld
+        };
+        let (inner, guard) = plane.inner.observe_call(kind, labels, plane.overridden)?;
+        let scoped = Enforced {
+            inner: Arc::new(inner),
+            ..*plane
+        };
+        let call = Self {
+            guard,
+            outcome: CallOutcome::Returned,
+        };
+        Some((scoped, call))
+    }
+
+    fn error_outcome(&self, error: &anyhow::Error) -> CallOutcome {
+        if ErrorKind::of(error).is_some()
+            || error.is::<RejectedByDebugger>()
+            || error.is::<DeniedByAccessPolicy>()
+        {
+            CallOutcome::Rejected
+        } else if self.guard.is_timeout(error)
+            || error.chain().any(|cause| {
+                cause.is::<tokio::time::error::Elapsed>()
+                    || cause.is::<TimeoutExpired>()
+                    || cause
+                        .downcast_ref::<Status>()
+                        .is_some_and(|status| status.code() == Code::DeadlineExceeded)
+            })
+        {
+            CallOutcome::TimedOut
+        } else {
+            CallOutcome::Failed
+        }
+    }
+}
+
 impl<T: DapperControlPlane> DapperControlPlaneHandler<T> {
     async fn to_tonic<M, R>(
         &self,
+        kind: CallKind,
         request: Request<M>,
-        run: impl AsyncFnOnce(&Enforced<T>, M) -> anyhow::Result<R>,
+        run: impl AsyncFnOnce(&Enforced<T>, M, Option<&mut ObservedCall>) -> anyhow::Result<R>,
     ) -> Result<Response<R>, Status> {
         let plane = self.control_plane(&request);
-        run(plane, request.into_inner())
-            .await
+        let result = if let Some((scoped, mut call)) =
+            ObservedCall::start(plane, kind, request.metadata())
+        {
+            let result = run(&scoped, request.into_inner(), Some(&mut call)).await;
+            let outcome = match &result {
+                Ok(_) => call.outcome,
+                Err(error) => call.error_outcome(error),
+            };
+            call.guard.finish(outcome);
+            result
+        } else {
+            run(plane, request.into_inner(), None).await
+        };
+        result
             .map(Response::new)
             .map_err(|error| error_status(&error))
     }
@@ -277,7 +353,7 @@ where
         &self,
         request: Request<EvalRequest>,
     ) -> Result<Response<EvalResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::Evaluate, request, async |plane, req, _| {
             let EvalRequest {
                 command,
                 frame_id,
@@ -296,7 +372,7 @@ where
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopResponse>, Status> {
-        self.to_tonic(request, async |plane, _| {
+        self.to_tonic(CallKind::Stop, request, async |plane, _, _| {
             plane.stop().await?;
             Ok(StopResponse {})
         })
@@ -307,7 +383,7 @@ where
         &self,
         request: Request<ThreadsRequest>,
     ) -> Result<Response<ThreadsResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::Threads, request, async |plane, req, _| {
             let ThreadsRequest { expansion } = req;
             let cp_result = plane.threads(expansion_from_proto(expansion)).await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
@@ -323,7 +399,7 @@ where
         &self,
         request: Request<StackTraceRequest>,
     ) -> Result<Response<StackTraceResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::StackTrace, request, async |plane, req, _| {
             let StackTraceRequest {
                 thread_id,
                 start_frame,
@@ -351,7 +427,7 @@ where
         &self,
         request: Request<ScopesRequest>,
     ) -> Result<Response<ScopesResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::Scopes, request, async |plane, req, _| {
             let ScopesRequest {
                 frame_id,
                 expansion,
@@ -372,7 +448,7 @@ where
         &self,
         request: Request<VariablesRequest>,
     ) -> Result<Response<VariablesResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::Variables, request, async |plane, req, _| {
             let VariablesRequest {
                 variables_reference,
             } = req;
@@ -389,7 +465,7 @@ where
         &self,
         request: Request<NavigateRequest>,
     ) -> Result<Response<NavigateResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::Navigate, request, async |plane, req, observed| {
             let NavigateRequest {
                 thread_id,
                 navigation_type,
@@ -401,6 +477,11 @@ where
             let cp_result = plane
                 .navigate(navigation_type_enum, thread_id.into(), single_thread)
                 .await?;
+            if let Some(call) = observed
+                && cp_result.result.timed_out()
+            {
+                call.outcome = CallOutcome::TimedOut;
+            }
             let (result_json, context_json) = cp_result.to_json_fields()?;
             Ok(NavigateResponse {
                 result_json,
@@ -414,7 +495,7 @@ where
         &self,
         request: Request<SetVariableRequest>,
     ) -> Result<Response<SetVariableResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::SetVariable, request, async |plane, req, _| {
             let SetVariableRequest {
                 variables_reference,
                 name,
@@ -436,7 +517,7 @@ where
         &self,
         request: Request<SetBreakpointsRequest>,
     ) -> Result<Response<SetBreakpointsResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::SetBreakpoints, request, async |plane, req, _| {
             let SetBreakpointsRequest {
                 source_path,
                 clear_existing,
@@ -469,20 +550,24 @@ where
         &self,
         request: Request<SetExceptionBreakpointsRequest>,
     ) -> Result<Response<SetExceptionBreakpointsResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
-            let SetExceptionBreakpointsRequest {
-                filters,
-                clear_existing,
-            } = req;
-            let cp_result = plane
-                .set_exception_breakpoints(&filters, clear_existing)
-                .await?;
-            let (result_json, context_json) = cp_result.to_json_fields()?;
-            Ok(SetExceptionBreakpointsResponse {
-                result_json,
-                context_json,
-            })
-        })
+        self.to_tonic(
+            CallKind::SetExceptionBreakpoints,
+            request,
+            async |plane, req, _| {
+                let SetExceptionBreakpointsRequest {
+                    filters,
+                    clear_existing,
+                } = req;
+                let cp_result = plane
+                    .set_exception_breakpoints(&filters, clear_existing)
+                    .await?;
+                let (result_json, context_json) = cp_result.to_json_fields()?;
+                Ok(SetExceptionBreakpointsResponse {
+                    result_json,
+                    context_json,
+                })
+            },
+        )
         .await
     }
 
@@ -490,7 +575,7 @@ where
         &self,
         request: Request<RawDapRequest>,
     ) -> Result<Response<RawDapResponse>, Status> {
-        self.to_tonic(request, async |plane, req| {
+        self.to_tonic(CallKind::Raw, request, async |plane, req, observed| {
             let RawDapRequest {
                 command,
                 arguments_json,
@@ -513,6 +598,11 @@ where
                 .await
             {
                 Ok(raw_dap_result) => {
+                    if let Some(call) = observed
+                        && raw_dap_result.timed_out()
+                    {
+                        call.outcome = CallOutcome::TimedOut;
+                    }
                     let response_json = serde_json::to_string(&raw_dap_result)
                         .context("Failed to serialize RawDapResult")?;
                     Ok(RawDapResponse {
@@ -524,11 +614,16 @@ where
                 // Classified errors fail the call itself so their
                 // `dapper-error-kind` metadata reaches the client.
                 Err(e) if ErrorKind::of(&e).is_some() => Err(e),
-                Err(e) => Ok(RawDapResponse {
-                    success: false,
-                    response_json: String::new(),
-                    error_message: format!("{:#}", e),
-                }),
+                Err(e) => {
+                    if let Some(call) = observed {
+                        call.outcome = call.error_outcome(&e);
+                    }
+                    Ok(RawDapResponse {
+                        success: false,
+                        response_json: String::new(),
+                        error_message: format!("{:#}", e),
+                    })
+                }
             }
         })
         .await
@@ -538,7 +633,7 @@ where
         &self,
         request: Request<CapabilitiesRequest>,
     ) -> Result<Response<CapabilitiesResponse>, Status> {
-        self.to_tonic(request, async |plane, _| {
+        self.to_tonic(CallKind::Capabilities, request, async |plane, _, _| {
             let result = plane.capabilities().await?;
             // Dual-write while older clients are still deployed: they only read
             // `capabilities_json`, and treat empty as "not yet available". Stop
@@ -561,7 +656,7 @@ where
         &self,
         request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        self.to_tonic(request, async |plane, _| {
+        self.to_tonic(CallKind::Status, request, async |plane, _, _| {
             let cp_result = plane.status().await?;
             let (result_json, context_json) = cp_result.to_json_fields()?;
             Ok(StatusResponse {
@@ -1408,9 +1503,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
 
     use dapper_access::Operation;
     use dapper_access::Preset;
+    use dapper_control_proto::dapper_control_plane_server::DapperControlPlane as _;
     use dapper_dap_protocol::data_types::Scope;
     use dapper_dap_protocol::data_types::StackFrame;
     use dapper_dap_protocol::data_types::Thread;
@@ -1418,6 +1515,7 @@ mod tests {
     use dapper_dap_protocol::enums::ScopePresentationHint;
     use dapper_dap_protocol::responses::ThreadsResponseBody;
     use dapper_session::SessionInfo;
+    use dapper_session::observation::Labels;
     use enumset::EnumSet;
     use prost::Message;
     use tokio::sync::Notify;
@@ -1451,7 +1549,17 @@ mod tests {
     /// Larger than tonic's default 4 MiB decoding limit.
     const LARGE_EVAL_LEN: usize = 5 * 1024 * 1024;
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct Observation {
+        kind: CallKind,
+        labels: Labels,
+        overridden: bool,
+        outcome: CallOutcome,
+    }
+
+    #[derive(Clone)]
     struct TestServer {
+        observer: Option<mpsc::Sender<Observation>>,
         stop_was_called: Arc<AtomicBool>,
         breakpoint_specs: Arc<Mutex<Vec<SourceBreakpoint>>>,
         /// The `Expansion` each threads/stack_trace/scopes call received.
@@ -1469,11 +1577,21 @@ mod tests {
     impl TestServer {
         fn new(stop_was_called: Arc<AtomicBool>) -> Self {
             TestServer {
+                observer: None,
                 stop_was_called,
                 breakpoint_specs: Arc::new(Mutex::new(Vec::new())),
                 expansions: Arc::new(Mutex::new(Vec::new())),
                 stop_gate: None,
             }
+        }
+
+        fn observing() -> (Self, mpsc::Receiver<Observation>) {
+            let (tx, rx) = mpsc::channel();
+            let server = Self {
+                observer: Some(tx),
+                ..Self::new(Arc::default())
+            };
+            (server, rx)
         }
 
         fn with_stop_gate(self, stop_gate: StopGate) -> Self {
@@ -1492,6 +1610,33 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl DapperControlPlane for TestServer {
+        fn observation_enabled(&self) -> bool {
+            self.observer.is_some()
+        }
+
+        fn observe_call(
+            &self,
+            kind: CallKind,
+            labels: Labels,
+            overridden: bool,
+        ) -> Option<(Self, CallGuard)> {
+            let mut scoped = self.clone();
+            let tx = scoped
+                .observer
+                .take()
+                .expect("disabled calls must skip the hook");
+            let guard = CallGuard::new(move |outcome| {
+                tx.send(Observation {
+                    kind,
+                    labels,
+                    overridden,
+                    outcome,
+                })
+                .unwrap();
+            });
+            Some((scoped, guard))
+        }
+
         async fn eval_repl(
             &self,
             command: &str,
@@ -1515,6 +1660,7 @@ mod tests {
         }
 
         async fn stop(&self) -> anyhow::Result<()> {
+            assert!(self.observer.is_none(), "must use the scoped control plane");
             self.stop_was_called.store(true, Ordering::Relaxed);
             if let Some(gate) = &self.stop_gate {
                 gate.entered.notify_one();
@@ -1634,7 +1780,13 @@ mod tests {
         ) -> anyhow::Result<ControlPlaneResult<dapper_session::NavigationResult>> {
             Ok(ControlPlaneResult {
                 result: dapper_session::NavigationResult {
-                    result: dapper_session::NavigateResult::CommandExecuted,
+                    result: if navigation_type == dapper_session::NavigationType::Pause {
+                        dapper_session::NavigateResult::TimedOut {
+                            timeout_seconds: Some(1),
+                        }
+                    } else {
+                        dapper_session::NavigateResult::CommandExecuted
+                    },
                     navigation_type,
                     extra: Default::default(),
                 },
@@ -1726,8 +1878,8 @@ mod tests {
         async fn send_dap_request(
             &self,
             command: RequestCommand,
-            _wait_for_event: bool,
-            _timeout_seconds: u64,
+            wait_for_event: bool,
+            timeout_seconds: u64,
         ) -> anyhow::Result<dapper_session::RawDapResult> {
             let body = match command {
                 RequestCommand::Pause(_) => dapper_dap_protocol::responses::ResponseBody::Pause,
@@ -1764,7 +1916,8 @@ mod tests {
 
             Ok(dapper_session::RawDapResult {
                 body,
-                event: None,
+                event: wait_for_event
+                    .then_some(dapper_session::WaitedEvent::TimedOut { timeout_seconds }),
                 extra: Default::default(),
             })
         }
@@ -1784,6 +1937,193 @@ mod tests {
                 context: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn denied_and_overridden_calls_withhold_labels() -> anyhow::Result<()> {
+        let (server, calls) = TestServer::observing();
+        let stopped = server.stop_was_called.clone();
+        let token = OverrideToken::generate()?;
+        let handler = DapperControlPlaneHandler::new(
+            server,
+            AccessControl {
+                policy: Policy::try_new(Operation::Inspect | Operation::ReadValues)?,
+                override_token: Some(token.clone()),
+            },
+        );
+        let request = |token: &OverrideToken| {
+            let mut request = Request::new(StopRequest {});
+            request.metadata_mut().insert(
+                OVERRIDE_TOKEN_KEY,
+                MetadataValue::try_from(token.expose()).unwrap(),
+            );
+            request.metadata_mut().insert_bin(
+                "dapper-reason-bin",
+                BinaryMetadataValue::from_bytes(b"stop\nnow"),
+            );
+            request
+        };
+        let refusal = handler
+            .stop(request(&OverrideToken::generate()?))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ErrorKind::from_status(&refusal),
+            Some(ErrorKind::OperationNotPermitted)
+        );
+        assert!(!stopped.load(Ordering::Relaxed));
+        handler.stop(request(&token)).await?;
+        assert!(stopped.load(Ordering::Relaxed));
+        for (overridden, outcome) in [
+            (false, CallOutcome::Rejected),
+            (true, CallOutcome::Returned),
+        ] {
+            assert_eq!(
+                calls.try_recv()?,
+                Observation {
+                    kind: CallKind::Stop,
+                    labels: Labels::Withheld,
+                    overridden,
+                    outcome,
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn even_a_permitted_call_withholds_its_labels_under_override() -> anyhow::Result<()> {
+        let (server, calls) = TestServer::observing();
+        let token = OverrideToken::generate()?;
+        let handler = DapperControlPlaneHandler::new(
+            server,
+            AccessControl {
+                policy: Policy::UNRESTRICTED,
+                override_token: Some(token.clone()),
+            },
+        );
+        let status_request = || {
+            let mut request = Request::new(StatusRequest {});
+            request.metadata_mut().insert_bin(
+                "dapper-caller-bin",
+                BinaryMetadataValue::from_bytes(b"test\tclient"),
+            );
+            request.metadata_mut().insert_bin(
+                "dapper-reason-bin",
+                BinaryMetadataValue::from_bytes(b"check\nstatus"),
+            );
+            request
+        };
+        handler.status(status_request()).await?;
+        assert_eq!(
+            calls.try_recv()?.labels,
+            Labels::Visible {
+                caller: Some("test client".into()),
+                reason: Some("check status".into()),
+            }
+        );
+        let mut request = status_request();
+        request
+            .metadata_mut()
+            .insert(OVERRIDE_TOKEN_KEY, MetadataValue::try_from(token.expose())?);
+        handler.status(request).await?;
+        assert_eq!(calls.try_recv()?.labels, Labels::Withheld);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_an_in_flight_call_abandons_only_that_call() -> anyhow::Result<()> {
+        let (server, calls) = TestServer::observing();
+        let gate = StopGate::default();
+        let handler = DapperControlPlaneHandler::new(
+            server.with_stop_gate(gate.clone()),
+            Policy::UNRESTRICTED.into(),
+        );
+        let mut pending = handler.stop(Request::new(StopRequest {}));
+        tokio::select! {
+            result = &mut pending => panic!("stop returned before release: {result:?}"),
+            _ = gate.entered.notified() => {}
+        }
+        handler.status(Request::new(StatusRequest {})).await?;
+        let completed = calls.try_recv()?;
+        assert_eq!(
+            (completed.kind, completed.outcome),
+            (CallKind::Status, CallOutcome::Returned)
+        );
+        drop(pending);
+        let cancelled = calls.try_recv()?;
+        assert_eq!(
+            (cancelled.kind, cancelled.outcome),
+            (CallKind::Stop, CallOutcome::Abandoned)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_observation_distinguishes_errors_from_a_failed_reply() -> anyhow::Result<()> {
+        let (server, calls) = TestServer::observing();
+        let handler = DapperControlPlaneHandler::new(server, Policy::UNRESTRICTED.into());
+        let raw = |command: &str, arguments: &str| {
+            handler.send_dap_request(Request::new(RawDapRequest {
+                command: command.into(),
+                arguments_json: arguments.into(),
+                ..Default::default()
+            }))
+        };
+        let failed = raw("unclassifiedError", "").await?.into_inner();
+        assert!(!failed.success);
+        assert_eq!(failed.error_message, "internal proxy failure");
+        assert_eq!(calls.try_recv()?.outcome, CallOutcome::Failed);
+        let rejected = raw("readMemory", r#"{"memoryReference":"0x0","count":1}"#)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ErrorKind::from_status(&rejected),
+            Some(ErrorKind::DapRequestRejected)
+        );
+        assert_eq!(calls.try_recv()?.outcome, CallOutcome::Rejected);
+        assert!(raw("threads", "{").await.is_err());
+        assert_eq!(calls.try_recv()?.outcome, CallOutcome::Failed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wait_timeout_is_still_returned_as_data() -> anyhow::Result<()> {
+        let (server, calls) = TestServer::observing();
+        let server = serve(None, server, Policy::UNRESTRICTED).await?;
+        let client = DapperControlPlaneClient::for_port(server.port);
+        let response = client
+            .navigate(dapper_session::NavigationType::Pause, 1.into(), None)
+            .await?;
+        assert!(response.result.timed_out());
+        let raw = client
+            .send_dap_request(RequestCommand::Threads, true, 1)
+            .await?;
+        assert!(raw.timed_out());
+        server.handle.abort();
+        for kind in [CallKind::Navigate, CallKind::Raw] {
+            let call = calls.try_recv()?;
+            assert_eq!((call.kind, call.outcome), (kind, CallOutcome::TimedOut));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_typed_deadlines_count_as_timeouts() {
+        let call = ObservedCall {
+            guard: CallGuard::new(|_| {}),
+            outcome: CallOutcome::Returned,
+        };
+        let deadline = anyhow::Error::new(Status::deadline_exceeded("deadline")).context("RPC");
+        assert_eq!(call.error_outcome(&deadline), CallOutcome::TimedOut);
+        let disconnect = Status::from_error(Box::new(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        )));
+        assert_eq!(call.error_outcome(&disconnect.into()), CallOutcome::Failed);
+        assert_eq!(
+            call.error_outcome(&anyhow::anyhow!("deadline exceeded")),
+            CallOutcome::Failed
+        );
     }
 
     async fn round_trip_breakpoint_specs(

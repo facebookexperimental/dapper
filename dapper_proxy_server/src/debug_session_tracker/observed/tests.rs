@@ -18,6 +18,8 @@ use dapper_session::observation::inspection::Text;
 
 use super::*;
 
+mod lineage;
+
 struct Tracker {
     state: ExecutionState,
     observed: Observed,

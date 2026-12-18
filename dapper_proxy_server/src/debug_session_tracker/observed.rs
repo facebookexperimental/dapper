@@ -4,11 +4,15 @@
 // LICENSE file in the root directory of this source tree.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use dapper_access::Operation;
 use dapper_access::Policy;
 use dapper_access::operations_needed_by;
+use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::Seq;
+use dapper_dap_protocol::data_types::ThreadId;
+use dapper_dap_protocol::data_types::VariablesReference;
 use dapper_dap_protocol::events::EventKind;
 use dapper_dap_protocol::oversized::DroppedKind;
 use dapper_dap_protocol::protocol as dap;
@@ -34,6 +38,9 @@ mod movements;
 use movements::Movements;
 
 const MAX_PENDING: usize = 256;
+const MAX_HANDLES: usize = 512;
+// Bound work under the execution lock separately from the number of distinct IDs.
+const MAX_ROWS_SCANNED: usize = 4096;
 
 #[derive(Debug, Default)]
 struct Writes {
@@ -151,7 +158,159 @@ enum Pending {
     Read {
         request: ReadRequest,
         stamp: DispatchStamp,
+        parent: Option<Seq>,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Parent {
+    seq: Seq,
+    thread: ThreadId,
+}
+
+#[derive(Debug, Default)]
+struct Namespace<Id> {
+    // None is a tombstone even if the first issuer was unobserved.
+    parents: HashMap<Id, Option<Parent>>,
+    blocked: bool,
+}
+
+impl<Id: Eq + Hash> Namespace<Id> {
+    fn issue(&mut self, rows: impl ExactSizeIterator<Item = Option<Id>>, parent: Option<Parent>) {
+        // An unchecked suffix could alias any previously issued handle.
+        if rows.len() > MAX_ROWS_SCANNED {
+            self.blocked = true;
+        }
+        if self.blocked {
+            return;
+        }
+        for id in rows.flatten() {
+            if self.parents.len() == MAX_HANDLES && !self.parents.contains_key(&id) {
+                self.blocked = true;
+                return;
+            }
+            self.parents
+                .entry(id)
+                .and_modify(|issuer| *issuer = None)
+                .or_insert(parent);
+        }
+    }
+
+    fn revoke(&mut self) {
+        for parent in self.parents.values_mut() {
+            *parent = None;
+        }
+    }
+
+    fn get(&self, id: &Id) -> Option<&Parent> {
+        if self.blocked {
+            return None;
+        }
+        self.parents.get(id)?.as_ref()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Lineage {
+    last_claim_after: Option<i64>,
+    frames: Namespace<FrameId>,
+    variables: Namespace<VariablesReference>,
+}
+
+impl Lineage {
+    // An early stop may already have issued handles for the new process.
+    // A late confirmation cannot erase claims made since its dispatch.
+    fn retire_through(&mut self, through: i64) {
+        if self.last_claim_after.is_some_and(|id| id > through) {
+            self.revoke();
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    fn revoke(&mut self) {
+        self.frames.revoke();
+        self.variables.revoke();
+    }
+
+    fn resolve(&self, request: &ReadRequest) -> Option<(ReadTarget, Option<Seq>)> {
+        let parent = match request {
+            ReadRequest::Threads => return Some((ReadTarget::AnyThread, None)),
+            ReadRequest::StackTrace { thread_id, .. } => {
+                return Some((ReadTarget::Thread(*thread_id), None));
+            }
+            ReadRequest::Scopes { frame_id } => self.frames.get(frame_id)?,
+            ReadRequest::Variables {
+                variables_reference,
+                ..
+            } => self.variables.get(variables_reference)?,
+        };
+        Some((ReadTarget::Thread(parent.thread), Some(parent.seq)))
+    }
+
+    fn disown(&mut self, reference: Option<VariablesReference>) {
+        if let Some(id) = reference.filter(|r| r.has_children()) {
+            self.variables.issue(std::iter::once(Some(id)), None);
+        }
+    }
+
+    fn issuer(&self, seq: Seq, read: &Read) -> Option<Parent> {
+        // A truncated page cannot prove uniqueness even for its retained prefix.
+        let truncated = match &read.inspection {
+            Inspection::Threads(_) => return None,
+            Inspection::StackTrace { frames, .. } => frames.truncated(),
+            Inspection::Scopes(page) => page.truncated(),
+            Inspection::Variables(page) => page.truncated(),
+        };
+        let (ReadTarget::Thread(thread), _) = self.resolve(&read.request)? else {
+            return None;
+        };
+        (!truncated).then_some(Parent { seq, thread })
+    }
+
+    fn record(&mut self, body: &ResponseBody, parent: Option<Parent>, through: i64) {
+        let child = |id: VariablesReference| id.has_children().then_some(id);
+        match body {
+            ResponseBody::StackTrace(body) => self
+                .frames
+                .issue(body.stack_frames.iter().map(|f| Some(f.id)), parent),
+            ResponseBody::Scopes(body) => self.variables.issue(
+                body.scopes.iter().map(|s| child(s.variables_reference)),
+                parent,
+            ),
+            ResponseBody::Variables(body) => self.variables.issue(
+                body.variables.iter().map(|v| child(v.variables_reference)),
+                parent,
+            ),
+            ResponseBody::Evaluate(body) => self.disown(Some(body.variables_reference)),
+            ResponseBody::SetVariable(body) => self.disown(body.variables_reference),
+            ResponseBody::SetExpression(body) => self.disown(body.variables_reference),
+            ResponseBody::Unknown(body) => self.block_issuers(&body.command),
+            _ => return,
+        }
+        self.last_claim_after = Some(through);
+    }
+
+    // An unscanned issuer may have claimed even IDs we have not seen yet.
+    fn block_all(&mut self) {
+        self.frames.blocked = true;
+        self.variables.blocked = true;
+    }
+
+    fn block_issuers(&mut self, command: &str) {
+        match command.parse() {
+            Ok(Command::StackTrace) => self.frames.blocked = true,
+            Ok(
+                Command::Scopes
+                | Command::Variables
+                | Command::Evaluate
+                | Command::SetVariable
+                | Command::SetExpression,
+            ) => self.variables.blocked = true,
+            Err(_) | Ok(Command::Unknown) => self.block_all(),
+            _ => {}
+        }
+    }
 }
 
 /// Within a debuggee lifetime only a matching adapter reply resolves a mutation.
@@ -165,6 +324,7 @@ pub(super) struct Observed {
     adapter_writes: Writes,
     movements: Movements,
     last_dispatch: i64,
+    lineage: Lineage,
 }
 
 impl Observed {
@@ -176,6 +336,7 @@ impl Observed {
             adapter_writes: Writes::default(),
             movements: Movements::default(),
             last_dispatch: 0,
+            lineage: Lineage::default(),
         }
     }
 
@@ -209,9 +370,13 @@ impl Observed {
         let mutation = command == Command::Unknown
             || !needed
                 .is_subset(Operation::Inspect | Operation::ReadValues | Operation::ReadMemory);
-        let overflow = self.pending.len() == MAX_PENDING;
+        let overflow = !mutation && self.pending.len() == MAX_PENDING;
         if mutation || overflow {
-            self.invalidate();
+            self.pending.clear();
+        }
+        if overflow {
+            self.lineage.block_all();
+            self.lineage.last_claim_after = Some(seq.as_i64());
         }
         self.last_dispatch = seq.as_i64();
         let boundary = match command {
@@ -235,11 +400,17 @@ impl Observed {
             .dispatch(seq, mutation && !movement && !target_write);
         self.movements
             .dispatch(seq, movement.then_some(command), boundary);
+        if mutation
+            && (!self.target_writes.overflow.is_clear()
+                || !self.adapter_writes.overflow.is_clear()
+                || self.movements.uncertain())
+        {
+            // A drain proves completion but cannot prove rejection.
+            self.lineage.revoke();
+        }
         if !mutation
             && !overflow
-            && self.movements.is_clear()
-            && self.target_writes.is_clear()
-            && self.adapter_writes.is_clear()
+            && self.mutations_clear()
             && self.policy.allowed().is_superset(needed)
             && !matches!(origin, Origin::Call { overridden, .. } if overridden)
             && let Some(pending) = self.pending_read(state, request)
@@ -259,14 +430,11 @@ impl Observed {
         let Some(read) = ReadRequest::from_command(&request.command) else {
             return Some(Pending::Other);
         };
-        let target = match read {
-            ReadRequest::Threads => ReadTarget::AnyThread,
-            ReadRequest::StackTrace { thread_id, .. } => ReadTarget::Thread(thread_id),
-            ReadRequest::Scopes { .. } | ReadRequest::Variables { .. } => return None,
-        };
+        let (target, parent) = self.lineage.resolve(&read)?;
         Some(Pending::Read {
             request: read,
             stamp: state.dispatch_stamp(target),
+            parent,
         })
     }
 
@@ -278,6 +446,15 @@ impl Observed {
         let evidence = self
             .evidence(state, response)
             .unwrap_or(Evidence::Uncertain);
+        if response.success {
+            let issuer = match &evidence {
+                Evidence::Read(read) => self.lineage.issuer(response.request_seq, read),
+                _ => None,
+            };
+            // Handle grants affect future expansions, not the evidence just read.
+            self.lineage
+                .record(&response.body, issuer, self.last_dispatch);
+        }
         Observation::Reply {
             seq: response.request_seq,
             success: response.success,
@@ -296,31 +473,43 @@ impl Observed {
             if !matches!(boundary, Boundary::Restart) {
                 self.adapter_writes.retire_through(seq.as_i64());
             }
-        }
-        if target_write || adapter_write || !matches!(movement, movements::Reply::Other) {
+            self.lineage.retire_through(seq.as_i64() - 1);
             return Some(Evidence::None);
         }
-        let (request, stamp) = match self.pending.remove(&response.request_seq)? {
+        let moved = matches!(movement, movements::Reply::Answered);
+        if moved || target_write || adapter_write {
+            if response.success && moved && state.is_all_running() {
+                self.lineage.retire_through(seq.as_i64() - 1);
+            } else if response.success {
+                self.lineage.revoke();
+            }
+            return Some(Evidence::None);
+        }
+        let (request, stamp, parent) = match self.pending.remove(&response.request_seq)? {
             Pending::Other => return Some(Evidence::None),
-            Pending::Read { request, stamp } => (request, stamp),
+            Pending::Read {
+                request,
+                stamp,
+                parent,
+            } => (request, stamp, parent),
         };
         if !response.success {
             return Some(Evidence::None);
         }
         stamp.attribute(&state.reply_stamp())?;
+        if self.lineage.resolve(&request)?.1 != parent {
+            return None;
+        }
         let Some(inspection) = Inspection::capture(
             &request,
             &response.body,
             self.policy.allowed().contains(Operation::ReadValues),
         ) else {
-            return Some(Evidence::Unavailable {
-                request,
-                parent: None,
-            });
+            return Some(Evidence::Unavailable { request, parent });
         };
         Some(Evidence::Read(Box::new(Read {
             request,
-            parent: None,
+            parent,
             inspection,
         })))
     }
@@ -331,11 +520,15 @@ impl Observed {
         event: &dap::Event,
     ) -> Option<Observation> {
         match &event.event {
-            EventKind::Stopped(stop) => self
-                .movements
-                .stopped(stop.all_threads_stopped == Some(true)),
+            EventKind::Stopped(stop) => {
+                // Another thread can stop without any previous handle expiring.
+                self.lineage.revoke();
+                self.movements
+                    .stopped(stop.all_threads_stopped == Some(true));
+            }
             EventKind::Continued(resume) if resume.all_threads_continued.unwrap_or(true) => {
-                self.movements.continued()
+                self.lineage = Lineage::default();
+                self.movements.continued();
             }
             EventKind::Exited(_) | EventKind::Terminated(_) => {
                 // During relaunch this can be the old process exiting. Requests
@@ -343,21 +536,48 @@ impl Observed {
                 let through = self.movements.end(self.last_dispatch);
                 self.target_writes.retire_through(through);
                 self.adapter_writes.retire_through(through);
+                self.lineage.retire_through(through);
             }
             EventKind::Continued(_)
             | EventKind::Thread(_)
             | EventKind::Invalidated(_)
             | EventKind::Memory(_)
-            | EventKind::Process(_) => {}
+            | EventKind::Process(_) => self.lineage.revoke(),
+            EventKind::Output(output) => {
+                if output
+                    .variables_reference
+                    .is_some_and(|id| id.has_children())
+                {
+                    self.lineage.last_claim_after = Some(self.last_dispatch);
+                    self.lineage.disown(output.variables_reference);
+                }
+                return None;
+            }
+            EventKind::Unknown(body) if body.event == "output" => {
+                self.lineage.last_claim_after = Some(self.last_dispatch);
+                self.lineage.variables.blocked = true;
+                return None;
+            }
+            EventKind::Unknown(body) if matches!(body.event.as_str(), "invalidated" | "memory") => {
+                self.lineage.revoke();
+            }
             _ => return None,
         }
-        self.invalidate();
+        self.pending.clear();
         Some(Observation::Execution(self.execution(state)))
     }
 
     pub(super) fn dropped(&mut self, state: &ExecutionState, kind: &DroppedKind) -> Observation {
+        self.lineage.last_claim_after = Some(self.last_dispatch);
         match kind {
-            DroppedKind::Response { request_seq, .. } => {
+            DroppedKind::Response {
+                request_seq,
+                command,
+            } => {
+                if !self.mutations_clear() {
+                    self.lineage.revoke();
+                }
+                self.lineage.block_issuers(command);
                 // The proxy fabricates a failure for the caller, not the adapter.
                 self.movements.dropped_reply(*request_seq);
             }
@@ -367,17 +587,27 @@ impl Observed {
                     "stopped" | "continued" | "exited" | "terminated" | "thread" | "process"
                 ) =>
             {
-                self.movements.lost_state(self.last_dispatch)
+                self.lineage.revoke();
+                self.movements.lost_state(self.last_dispatch);
             }
-            DroppedKind::Unidentified => self.movements.lost_state(self.last_dispatch),
+            DroppedKind::Unidentified => {
+                self.lineage.block_all();
+                self.movements.lost_state(self.last_dispatch);
+            }
+            DroppedKind::Event { event } if event == "output" => {
+                self.lineage.variables.blocked = true
+            }
+            DroppedKind::Event { event } if matches!(event.as_str(), "invalidated" | "memory") => {
+                self.lineage.revoke()
+            }
             DroppedKind::Event { .. } | DroppedKind::Request { .. } => {}
         }
-        self.invalidate();
+        self.pending.clear();
         Observation::Execution(self.execution(state))
     }
 
-    fn invalidate(&mut self) {
-        self.pending.clear();
+    fn mutations_clear(&self) -> bool {
+        self.movements.is_clear() && self.target_writes.is_clear() && self.adapter_writes.is_clear()
     }
 }
 

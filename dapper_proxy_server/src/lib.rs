@@ -7,6 +7,7 @@ pub(crate) mod backend;
 pub(crate) mod client;
 pub(crate) mod dapper_event;
 pub(crate) mod debug_session_tracker;
+pub mod observation;
 pub(crate) mod proxy;
 pub(crate) mod session_init;
 pub(crate) mod session_stamp;

@@ -313,6 +313,8 @@ pub struct SessionInitializer {
     next_seq: Seq,
     /// Sequence number of the launch/attach request, for matching its response.
     debug_request_seq: Option<Seq>,
+    /// Whether the `initialized` event arrived before `wait_for_initialized_event`.
+    initialized_received: bool,
     /// Whether the launch/attach response arrived before `wait_for_debug_response`.
     debug_response_received: bool,
     timeout: Duration,
@@ -378,6 +380,7 @@ impl SessionInitializer {
             config,
             next_seq: Seq(1),
             debug_request_seq: None,
+            initialized_received: false,
             debug_response_received: false,
             timeout,
             receive_idle_timeout: DEFAULT_RECEIVE_IDLE_TIMEOUT,
@@ -586,6 +589,9 @@ impl SessionInitializer {
                         &mut self.adapter_capabilities,
                         caps_event.capabilities.clone(),
                     );
+                }
+                EventKind::Initialized(_) => {
+                    self.initialized_received = true;
                 }
                 _ => {}
             },
@@ -988,15 +994,17 @@ impl SessionInitializer {
         &mut self,
         channel: &mut DuplexChannel,
     ) -> anyhow::Result<()> {
+        if self.initialized_received {
+            debug!("Using previously received initialized event");
+            return Ok(());
+        }
         debug!("Waiting for initialized event");
         loop {
             let Some(msg) = self.recv_message(channel).await? else {
                 anyhow::bail!("Channel closed while waiting for initialized event");
             };
 
-            if let dap::Message::Event(ref event) = msg
-                && matches!(&event.event, EventKind::Initialized(_))
-            {
+            if self.initialized_received {
                 debug!("Received initialized event");
                 return Ok(());
             }
@@ -4401,6 +4409,55 @@ mod tests {
         assert!(
             !succeeded_flag.load(Ordering::SeqCst),
             "successful handshake must leave the flag false"
+        );
+        backend_handle
+            .await
+            .expect("backend task panicked")
+            .expect("mock backend failed");
+    }
+
+    #[tokio::test]
+    async fn test_initialized_event_before_initialize_response_completes_handshake() {
+        let (mut server, client) = DuplexChannel::in_memory(1024);
+        let backend_handle = tokio::spawn(async move {
+            let mut seq = Seq(1);
+            let mut launch_seq = None;
+            while let Some(dap::Message::Request(req)) = server.recv().await? {
+                match req.command {
+                    RequestCommand::Initialize(_) => {
+                        send_event(&mut server, &mut seq, EventKind::Initialized(None)).await?;
+                        let caps = Capabilities {
+                            supports_configuration_done_request: Some(true),
+                            ..Default::default()
+                        };
+                        let resp =
+                            response(&mut seq, req.seq, ResponseBody::Initialize(Some(caps)));
+                        server.send(resp.into()).await?;
+                    }
+                    RequestCommand::Launch(_) => launch_seq = Some(req.seq),
+                    RequestCommand::ConfigurationDone(_) => {
+                        let lseq = launch_seq.context("configurationDone before launch")?;
+                        for (rseq, body) in [
+                            (req.seq, ResponseBody::ConfigurationDone),
+                            (lseq, ResponseBody::Launch),
+                        ] {
+                            server.send(response(&mut seq, rseq, body).into()).await?;
+                        }
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::bail!("channel closed before configurationDone")
+        });
+
+        let result = SessionInitializer::new(launch_config(vec![], false), untracked_disconnect())
+            .with_timeout(Duration::from_millis(500))
+            .run(client)
+            .await;
+        assert!(
+            result.is_ok(),
+            "initialized event arriving before initialize response must complete handshake: {result:?}"
         );
         backend_handle
             .await

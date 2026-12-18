@@ -33,6 +33,7 @@ use strum::Display;
 
 mod child_session;
 pub mod config;
+pub mod observation;
 
 mod port;
 pub use port::Port;

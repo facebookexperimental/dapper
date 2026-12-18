@@ -21,11 +21,33 @@ use dapper_session::StackTraceResult;
 use dapper_session::StatusResult;
 use dapper_session::ThreadsResult;
 use dapper_session::VariablesResult;
+use dapper_session::observation::CallKind;
+use dapper_session::observation::Labels;
 
+use crate::CallGuard;
 use crate::ControlPlaneResult;
 
 #[async_trait::async_trait]
 pub trait DapperControlPlane: Send + Sync {
+    /// Allows the server to skip decoding caller metadata when nobody observes calls.
+    fn observation_enabled(&self) -> bool {
+        false
+    }
+
+    /// Scope a copy to this call before policy checks. `overridden` means the
+    /// server accepted the override token, not just that the caller sent one.
+    fn observe_call(
+        &self,
+        _kind: CallKind,
+        _labels: Labels,
+        _overridden: bool,
+    ) -> Option<(Self, CallGuard)>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Evaluate an expression or command in the given DAP evaluate context
     /// (`Repl` for a debugger console command, `Watch` for the value alone).
     async fn eval_repl(
@@ -131,4 +153,21 @@ pub trait DapperControlPlane: Send + Sync {
 
     /// Get session status and context (execution state, stop reason, breakpoints, etc.)
     async fn status(&self) -> anyhow::Result<ControlPlaneResult<StatusResult>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DapperControlPlaneClient;
+
+    #[test]
+    fn observation_is_opt_in() {
+        let client = DapperControlPlaneClient::for_port(dapper_session::Port::try_new(1).unwrap());
+        assert!(!client.observation_enabled());
+        assert!(
+            client
+                .observe_call(CallKind::Status, Labels::Withheld, false)
+                .is_none()
+        );
+    }
 }

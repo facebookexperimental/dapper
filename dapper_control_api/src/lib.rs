@@ -37,6 +37,7 @@ mod rendered_response;
 pub use rendered_response::RenderedResponse;
 
 mod protocol;
+pub use dapper_session::observation::CallGuard;
 pub use protocol::DapperControlPlane;
 
 mod target;

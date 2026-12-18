@@ -5,9 +5,11 @@
 
 //! Read-only evidence from a debug session. No adapter or control-plane handles.
 
-pub mod current;
-pub mod history;
+mod current;
+mod feed;
+mod history;
 
+pub use current::Current;
 use dapper_dap_protocol::data_types::Seq;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::enums::StoppedReason;
@@ -21,6 +23,12 @@ use dapper_session::observation::Labels;
 use dapper_session::observation::inspection::Inspection;
 use dapper_session::observation::inspection::MAX_INSPECTION_BYTES;
 use dapper_session::observation::inspection::ReadRequest;
+pub use feed::Capture;
+pub use feed::Reader;
+pub use feed::Snapshot;
+pub use history::Cursor;
+pub use history::Entry;
+pub use history::ReadError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {

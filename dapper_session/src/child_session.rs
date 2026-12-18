@@ -642,7 +642,7 @@ fn coerce_port(value: &serde_json::Value, source: &str) -> Result<Port, ResolveE
 /// substitution is whole-node only, which preserves value types.
 fn parse_template(s: &str) -> Option<&str> {
     let inner = s.strip_prefix("${")?.strip_suffix('}')?;
-    (!inner.is_empty()).then_some(inner)
+    (!inner.is_empty() && !inner.contains(['{', '}'])).then_some(inner)
 }
 
 /// Translate a dotted path (`configuration.connect.host`) to an RFC 6901 JSON
@@ -1446,5 +1446,63 @@ mod tests {
             SpawnConfig::Tcp(tcp) => assert_eq!(tcp.addr, "127.0.0.1:9000".parse().unwrap()),
             other => panic!("expected tcp spawn config inherited from parent, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_parse_template_treats_multi_placeholder_and_nested_braces_as_literals() {
+        for literal in [
+            "${a}-${b}",
+            "${a} ${b}",
+            "${a}${b}",
+            "${a}}",
+            "${{a}}",
+            "${}",
+            "x-${a}",
+            "${a}-x",
+        ] {
+            assert_eq!(
+                parse_template(literal),
+                None,
+                "`{literal}` should be treated as a literal"
+            );
+        }
+        assert_eq!(
+            parse_template("${configuration.connect.host}"),
+            Some("configuration.connect.host")
+        );
+
+        let parent: DebugSessionConfig = serde_json::from_str(
+            r#"{
+                "spawnConfig": { "type": "stdio", "cmd": "adapter" },
+                "childSessions": {
+                    "autoSpawn": true,
+                    "profile": {
+                        "rules": [{
+                            "when": {},
+                            "childBackend": { "type": "stdio", "cmd": "child", "args": ["${a}-${b}"] },
+                            "debugRequest": { "request": "launch", "arguments": { "tag": "${a}-${b}" } }
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let args = start_debugging_args(serde_json::json!({
+            "request": "launch",
+            "configuration": { "a": "left", "b": "right" }
+        }));
+        let child = resolve_child_session(&parent, &args)
+            .expect("multi-placeholder strings should resolve verbatim as literals");
+        let SpawnConfig::Stdio(stdio) = &child.spawn_config else {
+            panic!("expected stdio spawn config");
+        };
+        assert_eq!(stdio.args, vec!["${a}-${b}"]);
+        let Some(DebugRequest::Launch(launch)) = &child.debug_request else {
+            panic!("expected launch debug request");
+        };
+        assert_eq!(
+            launch.extra.get("tag"),
+            Some(&serde_json::json!("${a}-${b}"))
+        );
     }
 }

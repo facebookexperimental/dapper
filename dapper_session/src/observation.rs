@@ -8,6 +8,8 @@
 use dapper_access::Operation;
 use dapper_access::Policy;
 
+pub mod inspection;
+
 /// One control-plane invocation, not a DAP sequence number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallId(pub u64);

@@ -10,7 +10,9 @@ use dapper_access::Operation;
 use dapper_access::Policy;
 use dapper_access::operation_names;
 use dapper_access::operations_needed_by;
+use dapper_dap_protocol::data_types::Breakpoint;
 use dapper_dap_protocol::data_types::FrameId;
+use dapper_dap_protocol::data_types::Module;
 use dapper_dap_protocol::data_types::Scope;
 use dapper_dap_protocol::data_types::Source;
 use dapper_dap_protocol::data_types::SourceBreakpoint;
@@ -446,17 +448,140 @@ fn navigation_without_values(navigation: NavigationResult) -> NavigationResult {
     }
 }
 
-/// `raw` without the program's data in the event it waited for, or any
-/// unparsed response payload dapper cannot vet. Known response bodies are left
-/// as they are: requests whose known responses hold values require
-/// `read_values`.
-fn raw_without_values(raw: RawDapResult) -> RawDapResult {
-    let RawDapResult {
-        body,
-        event,
-        extra: _,
-    } = raw;
-    let body = match body {
+fn dap_breakpoint_without_values(mut breakpoint: Breakpoint) -> Breakpoint {
+    breakpoint.message = None;
+    breakpoint.source = breakpoint.source.map(source_without_values);
+    breakpoint.extra.clear();
+    breakpoint
+}
+
+fn breakpoints_without_values(breakpoints: Vec<Breakpoint>) -> Vec<Breakpoint> {
+    breakpoints
+        .into_iter()
+        .map(dap_breakpoint_without_values)
+        .collect()
+}
+
+fn module_without_values(mut module: Module) -> Module {
+    module.extra.clear();
+    module
+}
+
+fn response_body_without_values(body: ResponseBody) -> ResponseBody {
+    match body {
+        unit @ (ResponseBody::Cancel
+        | ResponseBody::ConfigurationDone
+        | ResponseBody::Launch
+        | ResponseBody::Attach
+        | ResponseBody::Restart
+        | ResponseBody::Disconnect
+        | ResponseBody::Terminate
+        | ResponseBody::Next
+        | ResponseBody::StepIn
+        | ResponseBody::StepOut
+        | ResponseBody::StepBack
+        | ResponseBody::ReverseContinue
+        | ResponseBody::RestartFrame
+        | ResponseBody::Goto
+        | ResponseBody::Pause
+        | ResponseBody::TerminateThreads
+        | ResponseBody::StartDebugging) => unit,
+        ResponseBody::Threads(mut body) => {
+            body.extra.clear();
+            ResponseBody::Threads(body)
+        }
+        ResponseBody::StackTrace(mut body) => {
+            body.stack_frames = body
+                .stack_frames
+                .into_iter()
+                .map(stack_frame_without_values)
+                .collect();
+            body.extra.clear();
+            ResponseBody::StackTrace(body)
+        }
+        ResponseBody::Scopes(mut body) => {
+            body.scopes = body.scopes.into_iter().map(scope_without_values).collect();
+            body.extra.clear();
+            ResponseBody::Scopes(body)
+        }
+        ResponseBody::SetBreakpoints(mut body) => {
+            body.breakpoints = breakpoints_without_values(body.breakpoints);
+            body.extra.clear();
+            ResponseBody::SetBreakpoints(body)
+        }
+        ResponseBody::SetFunctionBreakpoints(mut body) => {
+            body.breakpoints = breakpoints_without_values(body.breakpoints);
+            body.extra.clear();
+            ResponseBody::SetFunctionBreakpoints(body)
+        }
+        ResponseBody::SetExceptionBreakpoints(body) => {
+            ResponseBody::SetExceptionBreakpoints(body.map(|mut body| {
+                body.breakpoints = body.breakpoints.map(breakpoints_without_values);
+                body.extra.clear();
+                body
+            }))
+        }
+        ResponseBody::SetDataBreakpoints(mut body) => {
+            body.breakpoints = breakpoints_without_values(body.breakpoints);
+            body.extra.clear();
+            ResponseBody::SetDataBreakpoints(body)
+        }
+        ResponseBody::SetInstructionBreakpoints(mut body) => {
+            body.breakpoints = breakpoints_without_values(body.breakpoints);
+            body.extra.clear();
+            ResponseBody::SetInstructionBreakpoints(body)
+        }
+        ResponseBody::DataBreakpointInfo(mut body) => {
+            body.extra.clear();
+            ResponseBody::DataBreakpointInfo(body)
+        }
+        ResponseBody::Continue(mut body) => {
+            body.extra.clear();
+            ResponseBody::Continue(body)
+        }
+        ResponseBody::Source(mut body) => {
+            body.extra.clear();
+            ResponseBody::Source(body)
+        }
+        ResponseBody::Modules(mut body) => {
+            body.modules = body
+                .modules
+                .into_iter()
+                .map(module_without_values)
+                .collect();
+            body.extra.clear();
+            ResponseBody::Modules(body)
+        }
+        ResponseBody::LoadedSources(mut body) => {
+            body.sources = body
+                .sources
+                .into_iter()
+                .map(source_without_values)
+                .collect();
+            body.extra.clear();
+            ResponseBody::LoadedSources(body)
+        }
+        ResponseBody::Locations(body) => ResponseBody::Locations(body.map(|mut body| {
+            body.source = source_without_values(body.source);
+            body.extra.clear();
+            body
+        })),
+        ResponseBody::BreakpointLocations(mut body) => {
+            body.extra.clear();
+            ResponseBody::BreakpointLocations(body)
+        }
+        ResponseBody::StepInTargets(mut body) => {
+            body.extra.clear();
+            ResponseBody::StepInTargets(body)
+        }
+        ResponseBody::GotoTargets(mut body) => {
+            body.extra.clear();
+            ResponseBody::GotoTargets(body)
+        }
+        ResponseBody::WriteMemory(body) => ResponseBody::WriteMemory(body.map(|mut body| {
+            body.extra.clear();
+            body
+        })),
         ResponseBody::Unknown(UnknownResponseBody {
             command,
             body: _,
@@ -466,10 +591,34 @@ fn raw_without_values(raw: RawDapResult) -> RawDapResult {
             body: None,
             extra: Default::default(),
         }),
-        other => other,
-    };
-    RawDapResult {
+        redacted @ (ResponseBody::Initialize(_)
+        | ResponseBody::Variables(_)
+        | ResponseBody::Evaluate(_)
+        | ResponseBody::SetVariable(_)
+        | ResponseBody::SetExpression(_)
+        | ResponseBody::Completions(_)
+        | ResponseBody::ExceptionInfo(_)
+        | ResponseBody::ReadMemory(_)
+        | ResponseBody::Disassemble(_)
+        | ResponseBody::RunInTerminal(_)) => ResponseBody::Unknown(UnknownResponseBody {
+            command: redacted.as_ref().to_owned(),
+            body: None,
+            extra: Default::default(),
+        }),
+    }
+}
+
+/// `raw` without the program's data in its response body or waited-for event,
+/// stripping unvetted adapter fields and redacting value-bearing or unparsed
+/// payloads.
+fn raw_without_values(raw: RawDapResult) -> RawDapResult {
+    let RawDapResult {
         body,
+        event,
+        extra: _,
+    } = raw;
+    RawDapResult {
+        body: response_body_without_values(body),
         event: event.map(waited_event_without_values),
         extra: Default::default(),
     }
@@ -1426,5 +1575,332 @@ mod tests {
                 extra: IndexMap::new(),
             })
         );
+    }
+
+    #[test]
+    fn raw_without_values_strips_typed_response_bodies_and_redacts_value_bodies() {
+        use dapper_dap_protocol::capabilities::Capabilities;
+        use dapper_dap_protocol::data_types::Breakpoint;
+        use dapper_dap_protocol::data_types::BreakpointId;
+        use dapper_dap_protocol::data_types::BreakpointLocation;
+        use dapper_dap_protocol::data_types::GotoTarget;
+        use dapper_dap_protocol::data_types::Module;
+        use dapper_dap_protocol::data_types::StepInTarget;
+        use dapper_dap_protocol::data_types::Thread;
+        use dapper_dap_protocol::data_types::Variable;
+        use dapper_dap_protocol::responses::BreakpointLocationsResponseBody;
+        use dapper_dap_protocol::responses::CompletionsResponseBody;
+        use dapper_dap_protocol::responses::ContinueResponseBody;
+        use dapper_dap_protocol::responses::DataBreakpointInfoResponseBody;
+        use dapper_dap_protocol::responses::DisassembleResponseBody;
+        use dapper_dap_protocol::responses::EvaluateResponseBody;
+        use dapper_dap_protocol::responses::ExceptionInfoResponseBody;
+        use dapper_dap_protocol::responses::GotoTargetsResponseBody;
+        use dapper_dap_protocol::responses::LoadedSourcesResponseBody;
+        use dapper_dap_protocol::responses::LocationsResponseBody;
+        use dapper_dap_protocol::responses::ModulesResponseBody;
+        use dapper_dap_protocol::responses::ReadMemoryResponseBody;
+        use dapper_dap_protocol::responses::RunInTerminalResponseBody;
+        use dapper_dap_protocol::responses::ScopesResponseBody;
+        use dapper_dap_protocol::responses::SetBreakpointsResponseBody;
+        use dapper_dap_protocol::responses::SetDataBreakpointsResponseBody;
+        use dapper_dap_protocol::responses::SetExceptionBreakpointsResponseBody;
+        use dapper_dap_protocol::responses::SetExpressionResponseBody;
+        use dapper_dap_protocol::responses::SetFunctionBreakpointsResponseBody;
+        use dapper_dap_protocol::responses::SetInstructionBreakpointsResponseBody;
+        use dapper_dap_protocol::responses::SetVariableResponseBody;
+        use dapper_dap_protocol::responses::SourceResponseBody;
+        use dapper_dap_protocol::responses::StackTraceResponseBody;
+        use dapper_dap_protocol::responses::StepInTargetsResponseBody;
+        use dapper_dap_protocol::responses::ThreadsResponseBody;
+        use dapper_dap_protocol::responses::VariablesResponseBody;
+        use dapper_dap_protocol::responses::WriteMemoryResponseBody;
+
+        let secret = "card 4111";
+        let secret_extra = || IndexMap::from([("vendorSecret".to_owned(), json!(secret))]);
+        let secret_source = || Source {
+            name: Some("pay.py".to_owned()),
+            path: Some("/src/pay.py".to_owned()),
+            adapter_data: Some(json!(secret)),
+            sources: Some(vec![Source {
+                name: Some("inner.py".to_owned()),
+                adapter_data: Some(json!(secret)),
+                extra: secret_extra(),
+                ..Default::default()
+            }]),
+            extra: secret_extra(),
+            ..Default::default()
+        };
+        let secret_bp = || Breakpoint {
+            id: Some(BreakpointId(1)),
+            verified: false,
+            message: Some(secret.to_owned()),
+            source: Some(secret_source()),
+            line: Some(10),
+            extra: secret_extra(),
+            ..Default::default()
+        };
+
+        let typed_bodies: [(ResponseBody, &str); 18] = [
+            (
+                ResponseBody::Threads(ThreadsResponseBody {
+                    threads: vec![Thread {
+                        id: ThreadId(1),
+                        name: "main".to_owned(),
+                    }],
+                    extra: secret_extra(),
+                }),
+                "main",
+            ),
+            (
+                ResponseBody::StackTrace(StackTraceResponseBody {
+                    stack_frames: vec![StackFrame {
+                        id: FrameId(1),
+                        name: "charge".to_owned(),
+                        source: Some(secret_source()),
+                        extra: secret_extra(),
+                        ..Default::default()
+                    }],
+                    total_frames: Some(1),
+                    extra: secret_extra(),
+                }),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::Scopes(ScopesResponseBody {
+                    scopes: vec![Scope {
+                        name: "Locals".to_owned(),
+                        source: Some(secret_source()),
+                        extra: secret_extra(),
+                        ..Default::default()
+                    }],
+                    extra: secret_extra(),
+                }),
+                "Locals",
+            ),
+            (
+                ResponseBody::SetBreakpoints(SetBreakpointsResponseBody {
+                    breakpoints: vec![secret_bp()],
+                    extra: secret_extra(),
+                }),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::SetFunctionBreakpoints(SetFunctionBreakpointsResponseBody {
+                    breakpoints: vec![secret_bp()],
+                    extra: secret_extra(),
+                }),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::SetExceptionBreakpoints(Some(SetExceptionBreakpointsResponseBody {
+                    breakpoints: Some(vec![secret_bp()]),
+                    extra: secret_extra(),
+                })),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::SetDataBreakpoints(SetDataBreakpointsResponseBody {
+                    breakpoints: vec![secret_bp()],
+                    extra: secret_extra(),
+                }),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::SetInstructionBreakpoints(SetInstructionBreakpointsResponseBody {
+                    breakpoints: vec![secret_bp()],
+                    extra: secret_extra(),
+                }),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::DataBreakpointInfo(DataBreakpointInfoResponseBody {
+                    data_id: Some("id".to_owned()),
+                    description: "watch".to_owned(),
+                    extra: secret_extra(),
+                    ..Default::default()
+                }),
+                "watch",
+            ),
+            (
+                ResponseBody::Continue(ContinueResponseBody {
+                    all_threads_continued: Some(true),
+                    extra: secret_extra(),
+                }),
+                "allThreadsContinued",
+            ),
+            (
+                ResponseBody::Modules(ModulesResponseBody {
+                    modules: vec![Module {
+                        name: "mod".to_owned(),
+                        extra: secret_extra(),
+                        ..Default::default()
+                    }],
+                    total_modules: Some(1),
+                    extra: secret_extra(),
+                }),
+                "mod",
+            ),
+            (
+                ResponseBody::LoadedSources(LoadedSourcesResponseBody {
+                    sources: vec![secret_source()],
+                    extra: secret_extra(),
+                }),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::Locations(Some(LocationsResponseBody {
+                    source: secret_source(),
+                    line: 10,
+                    extra: secret_extra(),
+                    ..Default::default()
+                })),
+                "/src/pay.py",
+            ),
+            (
+                ResponseBody::Source(SourceResponseBody {
+                    content: "pass".to_owned(),
+                    extra: secret_extra(),
+                    ..Default::default()
+                }),
+                "pass",
+            ),
+            (
+                ResponseBody::BreakpointLocations(BreakpointLocationsResponseBody {
+                    breakpoints: vec![BreakpointLocation {
+                        line: 10,
+                        ..Default::default()
+                    }],
+                    extra: secret_extra(),
+                }),
+                "\"line\":10",
+            ),
+            (
+                ResponseBody::StepInTargets(StepInTargetsResponseBody {
+                    targets: vec![StepInTarget {
+                        id: 1,
+                        label: "callee".to_owned(),
+                        ..Default::default()
+                    }],
+                    extra: secret_extra(),
+                }),
+                "callee",
+            ),
+            (
+                ResponseBody::GotoTargets(GotoTargetsResponseBody {
+                    targets: vec![GotoTarget {
+                        id: 1,
+                        label: "line 10".to_owned(),
+                        line: 10,
+                        ..Default::default()
+                    }],
+                    extra: secret_extra(),
+                }),
+                "line 10",
+            ),
+            (
+                ResponseBody::WriteMemory(Some(WriteMemoryResponseBody {
+                    bytes_written: Some(4),
+                    extra: secret_extra(),
+                    ..Default::default()
+                })),
+                "\"bytesWritten\":4",
+            ),
+        ];
+
+        for (body, kept_marker) in typed_bodies {
+            let stripped = raw_without_values(RawDapResult {
+                body,
+                event: None,
+                extra: secret_extra(),
+            });
+            let serialized = serde_json::to_string(&stripped).unwrap();
+            assert!(
+                !serialized.contains(secret),
+                "stripped raw body leaked secret: {serialized}"
+            );
+            assert!(
+                serialized.contains(kept_marker),
+                "stripped raw body dropped structural field {kept_marker:?}: {serialized}"
+            );
+            assert!(
+                !matches!(stripped.body, ResponseBody::Unknown(_)),
+                "non-value typed body should stay typed after stripping: {:?}",
+                stripped.body
+            );
+        }
+
+        let redacted_bodies = [
+            ResponseBody::Initialize(Some(Capabilities {
+                supports_step_back: Some(true),
+                extra: secret_extra(),
+                ..Default::default()
+            })),
+            ResponseBody::Variables(VariablesResponseBody {
+                variables: vec![Variable {
+                    name: "card".to_owned(),
+                    value: secret.to_owned(),
+                    ..Default::default()
+                }],
+                extra: secret_extra(),
+            }),
+            ResponseBody::Evaluate(EvaluateResponseBody {
+                result: secret.to_owned(),
+                extra: secret_extra(),
+                ..Default::default()
+            }),
+            ResponseBody::SetVariable(SetVariableResponseBody {
+                value: secret.to_owned(),
+                extra: secret_extra(),
+                ..Default::default()
+            }),
+            ResponseBody::SetExpression(SetExpressionResponseBody {
+                value: secret.to_owned(),
+                extra: secret_extra(),
+                ..Default::default()
+            }),
+            ResponseBody::Completions(CompletionsResponseBody {
+                targets: vec![],
+                extra: secret_extra(),
+            }),
+            ResponseBody::ExceptionInfo(ExceptionInfoResponseBody {
+                exception_id: "ValueError".to_owned(),
+                description: Some(secret.to_owned()),
+                extra: secret_extra(),
+                ..Default::default()
+            }),
+            ResponseBody::ReadMemory(Some(ReadMemoryResponseBody {
+                address: "0x10".to_owned(),
+                data: Some(secret.to_owned()),
+                extra: secret_extra(),
+                ..Default::default()
+            })),
+            ResponseBody::Disassemble(Some(DisassembleResponseBody {
+                instructions: vec![],
+                extra: secret_extra(),
+            })),
+            ResponseBody::RunInTerminal(RunInTerminalResponseBody {
+                process_id: Some(42),
+                extra: secret_extra(),
+                ..Default::default()
+            }),
+        ];
+
+        for body in redacted_bodies {
+            let expected_command = body.as_ref().to_owned();
+            let stripped = raw_without_values(RawDapResult {
+                body,
+                event: None,
+                extra: secret_extra(),
+            });
+            assert_eq!(
+                stripped.body,
+                ResponseBody::Unknown(UnknownResponseBody {
+                    command: expected_command,
+                    body: None,
+                    extra: IndexMap::new(),
+                })
+            );
+        }
     }
 }

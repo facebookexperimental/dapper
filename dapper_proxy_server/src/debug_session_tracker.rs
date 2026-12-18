@@ -12,6 +12,7 @@ pub use execution_state::DispatchStamp;
 pub use execution_state::ReadTarget;
 pub use execution_state::ReplyStamp;
 mod history_writer;
+pub(crate) mod observed;
 mod output_state;
 #[cfg(test)]
 mod restart_schedules;
@@ -55,6 +56,7 @@ use tracker_inner::DebugSessionTrackerInner;
 
 use crate::dapper_event::DapperEvent;
 use crate::observation::Capture;
+use crate::observation::Origin;
 use crate::observation::Reader;
 use crate::stop_policy;
 
@@ -155,6 +157,7 @@ impl DebugSessionTracker {
             self.capture.is_none() && Arc::get_mut(&mut self.inner).is_some(),
             "enable observation once, before creating proxy clients"
         );
+        self.with_inner(|inner| inner.observed = Some(Box::new(observed::Observed::new(policy))));
         self.capture = Some(Arc::new(Capture::start(self.session_id.clone(), policy)));
         Ok(())
     }
@@ -251,6 +254,10 @@ impl DebugSessionTracker {
     }
 
     pub(crate) fn track_execution_request_to_backend(&self, request: &Request) {
+        self.track_dispatch(request, Origin::Main);
+    }
+
+    pub(crate) fn track_dispatch(&self, request: &Request, origin: Origin) {
         if Self::ends_session(request) {
             self.disconnect.send_if_modified(|disconnect| {
                 let first = *disconnect == SessionDisconnect::NotSent;
@@ -260,7 +267,12 @@ impl DebugSessionTracker {
                 first
             });
         }
-        self.with_inner(|inner| inner.execution_state.track_request(request));
+        self.with_inner(|inner| {
+            inner.execution_state.track_request(request);
+            if let (Some(capture), Some(observed)) = (&self.capture, &mut inner.observed) {
+                capture.publish(observed.dispatch(&inner.execution_state, request, origin));
+            }
+        });
     }
 
     #[cfg(test)]
@@ -289,6 +301,16 @@ impl DebugSessionTracker {
         }
     }
 
+    pub(crate) fn observe_dropped(&self, kind: &dapper_dap_protocol::oversized::DroppedKind) {
+        if let Some(capture) = &self.capture {
+            self.with_inner(|inner| {
+                if let Some(observed) = &mut inner.observed {
+                    capture.publish(observed.dropped(&inner.execution_state, kind));
+                }
+            });
+        }
+    }
+
     pub(crate) fn track_response_from_backend(
         &self,
         response: &Response,
@@ -306,6 +328,9 @@ impl DebugSessionTracker {
             inner
                 .execution_state
                 .track_response(response, inner.adapter_capabilities.as_ref());
+            if let (Some(capture), Some(observed)) = (&self.capture, &mut inner.observed) {
+                capture.publish(observed.reply(&inner.execution_state, response));
+            }
             match response.command_name() {
                 "setBreakpoints" => inner.breakpoint_state.complete_response(response),
                 "setExceptionBreakpoints" => {
@@ -343,6 +368,11 @@ impl DebugSessionTracker {
         }
         self.with_inner(|inner| {
             inner.execution_state.track_event(event);
+            if let (Some(capture), Some(observed)) = (&self.capture, &mut inner.observed)
+                && let Some(change) = observed.event(&inner.execution_state, event)
+            {
+                capture.publish(change);
+            }
             if let EventKind::Breakpoint(bp) = &event.event {
                 inner
                     .breakpoint_state

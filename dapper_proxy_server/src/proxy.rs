@@ -176,7 +176,7 @@ impl PendingReplies {
         // waiter for every request.
         inner.responses.retain(|_, waiter| !waiter.is_closed());
         inner.stops.retain(|waiter| !waiter.is_closed());
-        tracker.track_execution_request_to_backend(request);
+        tracker.track_dispatch(request, crate::observation::Origin::Secondary);
         inner.responses.insert(BackendSeq(request.seq), response_tx);
         inner.stops.push(stop_tx);
         (response, stop)
@@ -562,6 +562,7 @@ impl ProxyServer {
                                 kind = %dropped.kind,
                                 "Dropped {dropped} from the debug adapter: it was over the size limit"
                             );
+                            debug_session_tracker.observe_dropped(&dropped.kind);
                             let Some(response) = dropped.failed_response() else {
                                 continue;
                             };

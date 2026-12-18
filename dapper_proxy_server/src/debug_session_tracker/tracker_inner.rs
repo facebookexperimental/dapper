@@ -13,6 +13,7 @@ use dapper_session::SessionInfo;
 use super::breakpoint_state::BreakpointState;
 use super::exception_filter_state::ExceptionFilterState;
 use super::execution_state::ExecutionState;
+use super::observed::Observed;
 use super::output_state::OutputState;
 
 /// Mutable debug session state protected by the tracker's Mutex.
@@ -27,6 +28,7 @@ pub(super) struct DebugSessionTrackerInner {
     pub exception_filter_state: ExceptionFilterState,
     /// Execution state of the debuggee
     pub execution_state: ExecutionState,
+    pub observed: Option<Box<Observed>>,
     /// Output messages buffer
     pub output_state: OutputState,
     /// Control plane port (set after control plane starts)
@@ -54,6 +56,7 @@ impl DebugSessionTrackerInner {
             breakpoint_state: BreakpointState::new(),
             exception_filter_state: ExceptionFilterState::new(),
             execution_state: ExecutionState::default(),
+            observed: None,
             output_state,
             control_plane_port: None,
             scope_id: None,

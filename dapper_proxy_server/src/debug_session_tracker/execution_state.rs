@@ -29,6 +29,8 @@ use dapper_dap_protocol::requests::StepOutArguments;
 use dapper_dap_protocol::responses::ResponseBody;
 
 use super::drain::Drain;
+use crate::observation::Execution;
+use crate::observation::StopReason;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingExecutionRequest {
@@ -362,18 +364,39 @@ impl ExecutionState {
         }
     }
 
-    pub(super) fn summary(&self) -> dapper_session::VersionedExecutionStateSummary {
-        let status = match &self.current {
+    fn status(&self) -> dapper_session::ExecutionStatus {
+        match &self.current {
             ExecutionStatus::Unknown => dapper_session::ExecutionStatus::Unknown,
             ExecutionStatus::Exited => dapper_session::ExecutionStatus::Exited,
-            ExecutionStatus::Live { .. } => {
-                if self.is_all_running() {
-                    dapper_session::ExecutionStatus::Running
-                } else {
-                    dapper_session::ExecutionStatus::Stopped
-                }
+            ExecutionStatus::Live { .. } if self.is_all_running() => {
+                dapper_session::ExecutionStatus::Running
             }
+            ExecutionStatus::Live { .. } => dapper_session::ExecutionStatus::Stopped,
+        }
+    }
+
+    pub(super) fn observed_execution(&self) -> Execution {
+        let stamp = self.dispatch_stamp(ReadTarget::AllThreads);
+        let (thread, reason) = match &self.current {
+            ExecutionStatus::Live {
+                stop_info: Some(info),
+                ..
+            } => (info.thread_id, StopReason::from_dap(&info.reason)),
+            _ => (None, None),
         };
+        Execution {
+            version: stamp.version,
+            generation: stamp.resume_generation,
+            status: self.status(),
+            thread,
+            reason,
+            all_stopped: stamp.target_stopped,
+            moving: stamp.resume_in_flight,
+        }
+    }
+
+    pub(super) fn summary(&self) -> dapper_session::VersionedExecutionStateSummary {
+        let status = self.status();
         let (thread_id, stop_reason, description, additional_information) = match &self.current {
             ExecutionStatus::Live {
                 stop_info: Some(info),

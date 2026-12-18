@@ -23,7 +23,7 @@ use dapper_session::observation::Labels;
 use dapper_session::observation::inspection::Inspection;
 use dapper_session::observation::inspection::MAX_INSPECTION_BYTES;
 use dapper_session::observation::inspection::ReadRequest;
-pub use feed::Capture;
+pub(crate) use feed::Capture;
 pub use feed::Reader;
 pub use feed::Snapshot;
 pub use history::Cursor;

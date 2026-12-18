@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dapper_control_api::AccessControl;
+use dapper_control_api::CallGuard;
 use dapper_control_api::ControlPlaneResult;
 use dapper_control_api::ControlPlaneServer;
 use dapper_control_api::DapperControlPlane;
@@ -22,6 +23,7 @@ use dapper_dap_protocol::requests::RequestCommand;
 use dapper_proxy_server::ControlPlaneStatus;
 use dapper_proxy_server::DapperEvent;
 use dapper_proxy_server::ProxyClient;
+use dapper_proxy_server::RequestTimedOutError;
 use dapper_session::CapabilitiesResult;
 use dapper_session::Expansion;
 use dapper_session::NavigationResult;
@@ -38,6 +40,8 @@ use dapper_session::StackTraceResult;
 use dapper_session::StatusResult;
 use dapper_session::ThreadsResult;
 use dapper_session::VariablesResult;
+use dapper_session::observation::CallKind;
+use dapper_session::observation::Labels;
 
 /// A hook that tears down child sessions before the parent proxy shuts down.
 /// Kept generic (a boxed async closure) so this crate has no upward dependency
@@ -45,6 +49,7 @@ use dapper_session::VariablesResult;
 pub type ChildTeardownHook =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+#[derive(Clone)]
 struct DapperControlPlaneServiceImpl {
     proxy_server_abort: tokio::task::AbortHandle,
     proxy_client: ProxyClient,
@@ -62,6 +67,25 @@ impl DapperControlPlaneServiceImpl {
 
 #[async_trait]
 impl DapperControlPlane for DapperControlPlaneServiceImpl {
+    fn observation_enabled(&self) -> bool {
+        self.proxy_client.observation_enabled()
+    }
+
+    fn observe_call(
+        &self,
+        kind: CallKind,
+        labels: Labels,
+        overridden: bool,
+    ) -> Option<(Self, CallGuard)> {
+        let (proxy_client, guard) = self.proxy_client.observe_call(kind, labels, overridden)?;
+        let service = Self {
+            proxy_client,
+            child_teardown: self.child_teardown.clone(),
+            proxy_server_abort: self.proxy_server_abort.clone(),
+        };
+        Some((service, guard.with_timeout_error::<RequestTimedOutError>()))
+    }
+
     async fn eval_repl(
         &self,
         command: &str,
@@ -332,16 +356,26 @@ mod tests {
 
     use super::*;
 
+    mod observation;
+
     struct StopTestHarness {
         service: Arc<DapperControlPlaneServiceImpl>,
         adapter: DuplexChannel,
-        _main_client: DuplexChannel,
+        main_client: DuplexChannel,
         proxy_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
     }
 
     async fn setup_stop_harness(
         config: DapperConfig,
         child_teardown: Option<ChildTeardownHook>,
+    ) -> StopTestHarness {
+        setup_harness(config, child_teardown, None).await
+    }
+
+    async fn setup_harness(
+        config: DapperConfig,
+        child_teardown: Option<ChildTeardownHook>,
+        watch: Option<AccessControl>,
     ) -> StopTestHarness {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -353,7 +387,10 @@ mod tests {
 
         let backend = Backend::from_tcp("127.0.0.1", port).await.unwrap();
         let adapter = accept.await.unwrap();
-        let proxy = ProxyServer::new(backend, config, None, SessionId::from("stop-test"), None);
+        let mut proxy = ProxyServer::new(backend, config, None, SessionId::generate(), None);
+        if let Some(access) = watch {
+            proxy = proxy.with_observation(access.policy).unwrap();
+        }
         let proxy_client = proxy.create_client(ClientId::new("control-plane"));
         let (main_server_side, main_client) = DuplexChannel::in_memory(4096);
         let proxy_handle = tokio::spawn(proxy.run(main_server_side));
@@ -366,7 +403,7 @@ mod tests {
         StopTestHarness {
             service,
             adapter,
-            _main_client: main_client,
+            main_client,
             proxy_handle,
         }
     }

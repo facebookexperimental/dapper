@@ -5,6 +5,8 @@
 
 //! Read-only evidence from a debug session. No adapter or control-plane handles.
 
+pub mod history;
+
 use dapper_dap_protocol::data_types::Seq;
 use dapper_dap_protocol::data_types::ThreadId;
 use dapper_dap_protocol::enums::StoppedReason;

@@ -5,6 +5,7 @@
 
 //! Read-only evidence from a debug session. No adapter or control-plane handles.
 
+pub mod current;
 pub mod history;
 
 use dapper_dap_protocol::data_types::Seq;
@@ -82,7 +83,13 @@ pub struct Read {
 #[derive(Debug, PartialEq)]
 pub enum Evidence {
     None,
+    /// No trustworthy link to a read at the current stop.
     Uncertain,
+    /// A known read succeeded but its body could not be projected.
+    Unavailable {
+        request: ReadRequest,
+        parent: Option<Seq>,
+    },
     Read(Box<Read>),
 }
 
@@ -144,7 +151,7 @@ impl Observation {
             | Self::Finished { .. }
             | Self::Dispatch { .. }
             | Self::Reply {
-                evidence: Evidence::None | Evidence::Uncertain,
+                evidence: Evidence::None | Evidence::Uncertain | Evidence::Unavailable { .. },
                 ..
             }
             | Self::Execution(_) => 0,

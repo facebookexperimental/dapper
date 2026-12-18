@@ -522,7 +522,10 @@ impl ExecutionState {
                 if !self.stopped_during_restart {
                     self.set_all_running();
                 }
-                self.pending_execution_requests.clear();
+                self.pending_execution_requests
+                    .retain(|req_seq, _| req_seq.as_i64() > seq);
+                self.moves.retain(|&move_seq, _| move_seq > seq);
+                self.early_move_stops.retain(|&move_seq, _| move_seq > seq);
             }
             tracing::debug!(
                 command = %response.command_name(),
@@ -3829,5 +3832,117 @@ mod tests {
             first_version, second_version,
             "repeated single-thread goto stops must receive distinct stop versions"
         );
+    }
+
+    #[test]
+    fn restart_clears_pre_restart_moves_and_early_stops() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        successful_goto(&inner, 10, 1);
+        track_from(&inner, &goto_request(12, 1));
+        track_to(&inner, &stopped(StoppedReason::Goto, 1, false));
+        assert!(!es(&inner).moves.is_empty());
+        assert!(!es(&inner).early_move_stops.is_empty());
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(20),
+                command: RequestCommand::Restart(Some(RestartArguments::default())),
+            }),
+        );
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: Seq(200),
+                request_seq: Seq(20),
+                success: true,
+                message: None,
+                body: ResponseBody::Restart,
+            }),
+        );
+
+        assert!(es(&inner).moves.is_empty());
+        assert!(es(&inner).early_move_stops.is_empty());
+        assert!(
+            !es(&inner)
+                .dispatch_stamp(ReadTarget::AnyThread)
+                .resume_in_flight
+        );
+
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, false));
+        assert_eq!(attributed_stop(&inner), Some(version(&inner)));
+    }
+
+    #[test]
+    fn failed_restart_preserves_pending_moves() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        successful_goto(&inner, 10, 1);
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(20),
+                command: RequestCommand::Restart(Some(RestartArguments::default())),
+            }),
+        );
+        let failed_restart: Response = serde_json::from_value(serde_json::json!({
+            "seq": 200,
+            "request_seq": 20,
+            "success": false,
+            "command": "restart",
+            "message": "restart unsupported",
+        }))
+        .expect("should parse failed restart response");
+        track_to(&inner, &Message::Response(failed_restart));
+
+        assert_eq!(attributed_stop(&inner), None);
+        track_to(&inner, &stopped(StoppedReason::Goto, 1, false));
+        assert_eq!(attributed_stop(&inner), Some(version(&inner)));
+    }
+
+    #[test]
+    fn restart_preserves_requests_dispatched_after_restart() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        track_from(&inner, &continue_request(9, 1));
+        successful_goto(&inner, 10, 1);
+
+        track_from(
+            &inner,
+            &Message::Request(Request {
+                seq: Seq(20),
+                command: RequestCommand::Restart(Some(RestartArguments::default())),
+            }),
+        );
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, false));
+        successful_goto(&inner, 21, 1);
+        track_from(&inner, &next(22, 1, false));
+
+        track_to(
+            &inner,
+            &Message::Response(Response {
+                seq: Seq(200),
+                request_seq: Seq(20),
+                success: true,
+                message: None,
+                body: ResponseBody::Restart,
+            }),
+        );
+
+        assert!(es(&inner).moves.keys().copied().eq([21]));
+        assert!(
+            es(&inner)
+                .pending_execution_requests
+                .keys()
+                .copied()
+                .eq([Seq(22)])
+        );
+        assert_eq!(attributed_stop(&inner), None);
+        track_to(&inner, &response(22, false, ResponseBody::Next));
+        assert_eq!(attributed_stop(&inner), None);
+        track_to(&inner, &stopped(StoppedReason::Goto, 1, false));
+        assert_eq!(attributed_stop(&inner), Some(version(&inner)));
     }
 }

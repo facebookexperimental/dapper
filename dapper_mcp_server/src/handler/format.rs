@@ -83,8 +83,14 @@ pub(super) fn format_memory_read(body: &ReadMemoryResponseBody) -> anyhow::Resul
 /// absolute column.
 pub(super) fn parse_address(s: &str) -> Option<u64> {
     if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         u64::from_str_radix(rest, 16).ok()
     } else {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         s.parse::<u64>().ok()
     }
 }

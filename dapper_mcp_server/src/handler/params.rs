@@ -480,8 +480,12 @@ pub(super) fn hex_string_to_bytes(hex: &str) -> anyhow::Result<Vec<u8>> {
     (0..hex.len())
         .step_by(2)
         .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|_| anyhow::anyhow!("invalid hex at position {}: {:?}", i, &hex[i..i + 2]))
+            let pair = &hex[i..i + 2];
+            anyhow::ensure!(
+                pair.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid hex at position {i}: {pair:?}"
+            );
+            Ok(u8::from_str_radix(pair, 16).expect("two ASCII hex digits always parse as u8"))
         })
         .collect()
 }

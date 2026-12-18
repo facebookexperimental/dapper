@@ -2873,6 +2873,9 @@ fn parse_address_invalid_returns_none() {
     assert_eq!(parse_address("0xZZ"), None);
     assert_eq!(parse_address("not a number"), None);
     assert_eq!(parse_address("12.34"), None);
+    assert_eq!(parse_address("+10"), None);
+    assert_eq!(parse_address("0x+10"), None);
+    assert_eq!(parse_address("0X+f"), None);
 }
 
 // -- hex_string_to_bytes: prefixes, parity, ASCII, payload cap, parse failures --
@@ -2906,6 +2909,26 @@ fn hex_string_to_bytes_rejects_bad_digit() {
     let err = hex_string_to_bytes("ZZZZ").unwrap_err().to_string();
     assert!(err.contains("invalid hex"), "got: {err}");
     assert!(err.contains("position 0"), "got: {err}");
+}
+
+#[test]
+fn hex_string_to_bytes_rejects_plus_sign() {
+    for (input, expected_pos) in [
+        ("+0", 0),
+        ("+a", 0),
+        ("0x+f", 0),
+        ("0X+FFa", 0),
+        ("FF9A+0", 4),
+    ] {
+        let Err(err) = hex_string_to_bytes(input) else {
+            panic!("`{input}` must not parse as hex bytes");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("invalid hex at position {expected_pos}")),
+            "input={input:?}, got: {msg}"
+        );
+    }
 }
 
 #[test]

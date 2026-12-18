@@ -392,6 +392,7 @@ pub fn resolve_child_session(
         install_default_exception_breakpoints: parent.install_default_exception_breakpoints,
         child_sessions: Some(child_child_sessions),
         access: parent.access.clone(),
+        watch: false,
     })
 }
 
@@ -1060,8 +1061,9 @@ mod tests {
     }
 
     #[test]
-    fn a_child_session_inherits_the_access_policy() {
+    fn a_child_session_inherits_the_access_policy_but_not_watch() {
         let mut parent = debugpy_parent();
+        parent.watch = true;
         parent.access = Some(AccessConfig {
             allow: vec!["minimal".parse().expect("minimal is a preset")],
         });
@@ -1072,6 +1074,7 @@ mod tests {
 
         let child = resolve_child_session(&parent, &args).expect("the connect-back rule matches");
 
+        assert!(!child.watch);
         assert_eq!(
             child.access, parent.access,
             "a child must not let its callers do more than the parent's"

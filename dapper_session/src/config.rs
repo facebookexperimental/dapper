@@ -89,6 +89,10 @@ pub struct DebugSessionConfig {
     /// Child sessions inherit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessConfig>,
+    /// Enable passive observation for this headless debug session only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub watch: bool,
 }
 
 fn default_install_default_exception_breakpoints() -> bool {
@@ -309,11 +313,13 @@ mod tests {
             install_default_exception_breakpoints: false,
             child_sessions: None,
             access: None,
+            watch: true,
         };
 
         let json = serde_json::to_string(&config).unwrap();
         let parsed: DebugSessionConfig = serde_json::from_str(&json).unwrap();
 
+        assert!(parsed.watch);
         assert_eq!(parsed.breakpoints.len(), 2);
         assert_eq!(parsed.metadata.get("sessionId").unwrap(), "test-session");
     }
@@ -632,8 +638,12 @@ mod tests {
         let parsed: DebugSessionConfig =
             serde_json::from_value(serde_json::json!({ "spawnConfig": spawn_config }))
                 .expect("a config with only a backend should parse");
+        assert!(!built.watch);
+        assert!(!parsed.watch);
+        let written = serde_json::to_value(&built).expect("a config should serialize");
+        assert!(written.get("watch").is_none());
         assert_eq!(
-            serde_json::to_value(&built).expect("a config should serialize"),
+            written,
             serde_json::to_value(&parsed).expect("a config should serialize"),
             "a field left unset should get the same default from the builder as from serde"
         );

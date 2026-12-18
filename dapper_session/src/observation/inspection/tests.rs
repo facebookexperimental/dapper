@@ -4,9 +4,13 @@
 // LICENSE file in the root directory of this source tree.
 
 use dapper_dap_protocol::data_types as dap;
+use dapper_dap_protocol::requests::ScopesArguments;
 use dapper_dap_protocol::requests::StackTraceArguments;
+use dapper_dap_protocol::requests::VariablesArguments;
+use dapper_dap_protocol::responses::ScopesResponseBody;
 use dapper_dap_protocol::responses::StackTraceResponseBody;
 use dapper_dap_protocol::responses::ThreadsResponseBody;
+use dapper_dap_protocol::responses::VariablesResponseBody;
 
 use super::*;
 
@@ -188,4 +192,146 @@ fn stack_preserves_page_format_and_only_top_level_source_identity() {
             }]
         );
     }
+}
+
+#[test]
+fn inspect_keeps_scope_structure_but_observed_labels_require_read_values() {
+    let command = RequestCommand::Scopes(ScopesArguments {
+        frame_id: FrameId(-1),
+        extra: [("vendor".into(), "request secret".into())].into(),
+    });
+    let request = ReadRequest::from_command(&command).unwrap();
+    assert_eq!(
+        request,
+        ReadRequest::Scopes {
+            frame_id: FrameId(-1)
+        }
+    );
+    let body = ResponseBody::Scopes(ScopesResponseBody {
+        scopes: vec![dap::Scope {
+            name: "sensitive".into(),
+            variables_reference: VariablesReference(i64::MAX),
+            expensive: true,
+            named_variables: Some(0),
+            extra: [("vendor".into(), "scope secret".into())].into(),
+            ..Default::default()
+        }],
+        extra: [("vendor".into(), "response secret".into())].into(),
+    });
+    for (read_values, name) in [
+        (false, Text::Withheld),
+        (true, Text::Complete("sensitive".into())),
+    ] {
+        let Some(Inspection::Scopes(page)) = Inspection::capture(&request, &body, read_values)
+        else {
+            panic!("expected scopes");
+        };
+        assert_eq!(
+            page.items(),
+            &[Scope {
+                name,
+                variables_reference: VariablesReference(i64::MAX),
+                named_variables: Some(0),
+                indexed_variables: None,
+                expensive: true,
+            }]
+        );
+    }
+}
+
+#[test]
+fn every_variable_filter_requires_read_values_and_discards_vendor_strings() {
+    let body = variables_response();
+    for (filter, expected) in [
+        (None, None),
+        (Some(VariablesFilter::Named), Some(Filter::Named)),
+        (Some(VariablesFilter::Indexed), Some(Filter::Indexed)),
+        (
+            Some(VariablesFilter::Other("vendor".repeat(10000))),
+            Some(Filter::Unsupported),
+        ),
+    ] {
+        let command = RequestCommand::Variables(VariablesArguments {
+            variables_reference: VariablesReference(i64::MAX),
+            filter,
+            start: Some(12),
+            count: Some(0),
+            format: Some(ValueFormat { hex: Some(false) }),
+            extra: [("vendor".into(), "request secret".into())].into(),
+        });
+        let request = ReadRequest::from_command(&command).unwrap();
+        assert_eq!(
+            request,
+            ReadRequest::Variables {
+                variables_reference: VariablesReference(i64::MAX),
+                filter: expected,
+                start: Some(12),
+                count: Some(0),
+                format: Some(ValueFormat { hex: Some(false) }),
+            }
+        );
+        assert_eq!(Inspection::capture(&request, &body, false), None);
+        let empty = ResponseBody::Variables(VariablesResponseBody::default());
+        assert_eq!(Inspection::capture(&request, &empty, false), None);
+        assert!(matches!(
+            Inspection::capture(&request, &body, true),
+            Some(Inspection::Variables(_))
+        ));
+    }
+}
+
+fn variables_response() -> ResponseBody {
+    ResponseBody::Variables(VariablesResponseBody {
+        variables: vec![
+            dap::Variable {
+                name: "key".into(),
+                value: "sensitive".into(),
+                var_type: Some("string".into()),
+                evaluate_name: Some("do_not_evaluate()".into()),
+                memory_reference: Some("private".into()),
+                variables_reference: VariablesReference(i64::MAX - 1),
+                named_variables: Some(3),
+                indexed_variables: Some(5),
+                extra: [("vendor".into(), "variable secret".into())].into(),
+                ..Default::default()
+            },
+            dap::Variable::default(),
+        ],
+        extra: [("vendor".into(), "response secret".into())].into(),
+    })
+}
+
+#[test]
+fn read_values_keeps_displayed_fields_and_child_handles_only() {
+    let request =
+        ReadRequest::from_command(&RequestCommand::Variables(Default::default())).unwrap();
+    let inspection = Inspection::capture(&request, &variables_response(), true).unwrap();
+    let Inspection::Variables(visible) = &inspection else {
+        panic!("expected variables")
+    };
+    assert_eq!(
+        visible.items()[0],
+        Variable {
+            name: Text::Complete("key".into()),
+            value: Text::Complete("sensitive".into()),
+            var_type: Text::Complete("string".into()),
+            variables_reference: VariablesReference(i64::MAX - 1),
+            named_variables: Some(3),
+            indexed_variables: Some(5),
+        }
+    );
+    assert_eq!(visible.items()[1].value, Text::Complete("".into()));
+    assert_eq!(visible.items()[1].var_type, Text::Unknown);
+    assert_eq!(
+        visible.items()[1].variables_reference,
+        VariablesReference(0)
+    );
+    assert_eq!(
+        inspection.retained_bytes(),
+        size_of::<Inspection>()
+            + size_of_val(visible.items())
+            + "key".len()
+            + "sensitive".len()
+            + "string".len()
+    );
 }

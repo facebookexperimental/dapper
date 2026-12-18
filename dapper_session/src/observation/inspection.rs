@@ -8,6 +8,9 @@
 use dapper_dap_protocol::data_types::FrameId;
 use dapper_dap_protocol::data_types::StackFrameFormat;
 use dapper_dap_protocol::data_types::ThreadId;
+use dapper_dap_protocol::data_types::ValueFormat;
+use dapper_dap_protocol::data_types::VariablesReference;
+use dapper_dap_protocol::enums::VariablesFilter;
 use dapper_dap_protocol::requests::RequestCommand;
 use dapper_dap_protocol::responses::ResponseBody;
 
@@ -26,6 +29,24 @@ pub enum ReadRequest {
         levels: Option<i64>,
         format: Option<StackFrameFormat>,
     },
+    Scopes {
+        frame_id: FrameId,
+    },
+    Variables {
+        variables_reference: VariablesReference,
+        filter: Option<Filter>,
+        start: Option<i64>,
+        count: Option<i64>,
+        format: Option<ValueFormat>,
+    },
+}
+
+/// An unsupported adapter filter is not an unfiltered request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Named,
+    Indexed,
+    Unsupported,
 }
 
 impl ReadRequest {
@@ -37,6 +58,20 @@ impl ReadRequest {
                 thread_id: args.thread_id,
                 start_frame: args.start_frame,
                 levels: args.levels,
+                format: args.format.clone(),
+            }),
+            RequestCommand::Scopes(args) => Some(Self::Scopes {
+                frame_id: args.frame_id,
+            }),
+            RequestCommand::Variables(args) => Some(Self::Variables {
+                variables_reference: args.variables_reference,
+                filter: args.filter.as_ref().map(|filter| match filter {
+                    VariablesFilter::Named => Filter::Named,
+                    VariablesFilter::Indexed => Filter::Indexed,
+                    VariablesFilter::Other(_) => Filter::Unsupported,
+                }),
+                start: args.start,
+                count: args.count,
                 format: args.format.clone(),
             }),
             _ => None,
@@ -78,6 +113,27 @@ pub struct Frame {
     pub column: i64,
     pub end_line: Option<i64>,
     pub end_column: Option<i64>,
+}
+
+/// A scope and its adapter-reported child counts, without expanding it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub name: Text,
+    pub variables_reference: VariablesReference,
+    pub named_variables: Option<i64>,
+    pub indexed_variables: Option<i64>,
+    pub expensive: bool,
+}
+
+/// A displayed value and its child handle, never an expression to evaluate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variable {
+    pub name: Text,
+    pub value: Text,
+    pub var_type: Text,
+    pub variables_reference: VariablesReference,
+    pub named_variables: Option<i64>,
+    pub indexed_variables: Option<i64>,
 }
 
 /// The retained prefix of one response, not necessarily the entire stack or collection.
@@ -156,10 +212,14 @@ pub enum Inspection {
         frames: Page<Frame>,
         total_frames: Option<i64>,
     },
+    Scopes(Page<Scope>),
+    Variables(Page<Variable>),
 }
 
 impl Inspection {
     /// Capture only the body expected by the read, without following references.
+    /// `inspect` permits scope handles and counts. Retaining adapter text or
+    /// any part of a variables page, including child handles, requires `read_values`.
     pub fn capture(request: &ReadRequest, body: &ResponseBody, read_values: bool) -> Option<Self> {
         match (request, body) {
             (ReadRequest::Threads, ResponseBody::Threads(body)) => Some(Self::Threads(
@@ -186,6 +246,29 @@ impl Inspection {
                     total_frames: body.total_frames,
                 })
             }
+            (ReadRequest::Scopes { .. }, ResponseBody::Scopes(body)) => Some(Self::Scopes(
+                Page::capture(&body.scopes, read_values, |scope, budget| Scope {
+                    name: budget.text(Some(&scope.name)),
+                    variables_reference: scope.variables_reference,
+                    named_variables: scope.named_variables,
+                    indexed_variables: scope.indexed_variables,
+                    expensive: scope.expensive,
+                }),
+            )),
+            (ReadRequest::Variables { .. }, ResponseBody::Variables(body)) if read_values => {
+                Some(Self::Variables(Page::capture(
+                    &body.variables,
+                    read_values,
+                    |variable, budget| Variable {
+                        name: budget.text(Some(&variable.name)),
+                        value: budget.text(Some(&variable.value)),
+                        var_type: budget.text(variable.var_type.as_deref()),
+                        variables_reference: variable.variables_reference,
+                        named_variables: variable.named_variables,
+                        indexed_variables: variable.indexed_variables,
+                    },
+                )))
+            }
             _ => None,
         }
     }
@@ -195,6 +278,8 @@ impl Inspection {
         match self {
             Self::Threads(threads) => threads.retained_bytes,
             Self::StackTrace { frames, .. } => frames.retained_bytes,
+            Self::Scopes(scopes) => scopes.retained_bytes,
+            Self::Variables(variables) => variables.retained_bytes,
         }
     }
 }

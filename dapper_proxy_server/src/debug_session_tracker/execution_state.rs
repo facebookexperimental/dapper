@@ -4,6 +4,7 @@
 // LICENSE file in the root directory of this source tree.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::RangeBounds;
@@ -26,6 +27,8 @@ use dapper_dap_protocol::requests::StepBackArguments;
 use dapper_dap_protocol::requests::StepInArguments;
 use dapper_dap_protocol::requests::StepOutArguments;
 use dapper_dap_protocol::responses::ResponseBody;
+
+use super::drain::Drain;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingExecutionRequest {
@@ -159,12 +162,96 @@ impl OutstandingMove {
     }
 }
 
+const MAX_PENDING_RESTARTS: usize = 256;
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Restarts {
+    pending: BTreeSet<i64>,
+    overflow: Option<Drain>,
+    // A pending rejection cannot make two disjoint successes overlap.
+    overlap_through: Option<i64>,
+    stops: RestartStops,
+}
+
+impl Restarts {
+    fn in_flight(&self) -> bool {
+        !self.pending.is_empty() || self.overflow.is_some()
+    }
+
+    fn dispatch(&mut self, request: &Request) {
+        let restart = matches!(request.command, RequestCommand::Restart(_));
+        let spill = restart && self.pending.len() == MAX_PENDING_RESTARTS;
+        if spill && self.overflow.is_none() {
+            self.overflow = Some(Drain::new(request.seq));
+        }
+        if let Some(drain) = &mut self.overflow {
+            drain.dispatch(request.seq, spill);
+        }
+        if restart && !spill {
+            self.pending.insert(request.seq.as_i64());
+        }
+    }
+}
+
+// A stopped event has no request ID. Keep the live process intact until a
+// restart succeeds, and record which dispatches each piece of evidence follows.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct RestartStops {
+    latest: Option<i64>,
+    all: Option<i64>,
+    info: Option<i64>,
+    threads: HashMap<ThreadId, i64>,
+}
+
+impl RestartStops {
+    fn record(&mut self, through: i64, stop: &StoppedEventBody) {
+        if stop.all_threads_stopped == Some(true) {
+            self.threads.clear();
+            self.all = Some(through);
+        } else if let Some(tid) = stop.thread_id {
+            self.threads.insert(tid, through);
+        } else {
+            return;
+        }
+        self.latest = Some(through);
+        if ExecutionState::is_valid_stopped_event(stop) {
+            self.info = Some(through);
+        }
+    }
+
+    fn retain_since(&self, seq: i64, current: &mut ExecutionStatus) {
+        let ExecutionStatus::Live {
+            running_threads,
+            stopped_threads,
+            remainder_status,
+            stop_info,
+        } = current
+        else {
+            return;
+        };
+        if self.info.is_none_or(|id| id < seq) {
+            *stop_info = None;
+        }
+        if self.all.is_some_and(|id| id >= seq) {
+            return;
+        }
+        // An old all-threads stop makes partial stops implicit in `current`.
+        // Rebuild from the explicit stops that are still live instead.
+        *stopped_threads = self
+            .threads
+            .iter()
+            .filter_map(|(&tid, &through)| (through >= seq).then_some(tid))
+            .collect();
+        running_threads.clear();
+        *remainder_status = RemainderStatus::Running;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExecutionState {
     current: ExecutionStatus,
     pub(crate) pending_execution_requests: HashMap<Seq, PendingExecutionRequest>,
-    pending_restart_seq: Option<Seq>,
-    stopped_during_restart: bool,
+    restarts: Restarts,
     version: u64,
     /// Advances whenever any client dispatches a request that moves the
     /// debuggee, before it is written to the adapter.
@@ -181,8 +268,7 @@ impl Default for ExecutionState {
         Self {
             current: ExecutionStatus::Unknown,
             pending_execution_requests: HashMap::new(),
-            pending_restart_seq: None,
-            stopped_during_restart: false,
+            restarts: Restarts::default(),
             version: 1,
             resume_generation: 0,
             moves: BTreeMap::new(),
@@ -260,8 +346,11 @@ impl ExecutionState {
                 ReadTarget::Thread(thread_id) => self.is_thread_stopped(thread_id),
                 ReadTarget::AnyThread => self.any_thread_stopped(),
             },
-            resume_in_flight: !self.pending_execution_requests.is_empty()
-                || self.pending_restart_seq.is_some()
+            resume_in_flight: self
+                .pending_execution_requests
+                .values()
+                .any(|request| !request.superseded)
+                || self.restarts.in_flight()
                 || !self.moves.is_empty(),
         }
     }
@@ -310,6 +399,7 @@ impl ExecutionState {
     }
 
     fn set_all_running(&mut self) {
+        self.restarts.stops.threads.clear();
         for pending in self.pending_execution_requests.values_mut() {
             pending.concurrent_stopped_threads.clear();
         }
@@ -342,6 +432,10 @@ impl ExecutionState {
             self.set_all_running();
             return;
         }
+        self.restarts
+            .stops
+            .threads
+            .retain(|tid, _| preserved_stopped.contains(tid));
         for pending in self.pending_execution_requests.values_mut() {
             pending
                 .concurrent_stopped_threads
@@ -412,19 +506,16 @@ impl ExecutionState {
     }
 
     pub(super) fn track_request(&mut self, request: &Request) {
+        self.restarts.dispatch(request);
         match &request.command {
             RequestCommand::Launch(_) | RequestCommand::Attach(_) => {
                 self.pending_execution_requests.clear();
                 self.moves.clear();
                 self.early_move_stops.clear();
-                self.pending_restart_seq = None;
-                self.stopped_during_restart = false;
+                self.restarts = Restarts::default();
                 self.set_all_running();
             }
-            RequestCommand::Restart(_) => {
-                self.pending_restart_seq = Some(request.seq);
-                self.stopped_during_restart = false;
-            }
+            RequestCommand::Restart(_) => {}
             RequestCommand::Goto(args) => {
                 self.moves.insert(
                     request.seq.as_i64(),
@@ -503,6 +594,19 @@ impl ExecutionState {
         capabilities: Option<&Capabilities>,
     ) {
         let seq = response.request_seq.as_i64();
+        if self
+            .restarts
+            .overflow
+            .as_mut()
+            .is_some_and(|d| d.answered(response.request_seq))
+        {
+            // The overflow barrier proves completion, not which process survived.
+            self.restarts.overflow = None;
+            self.restarts.overlap_through = self.restarts.pending.last().copied();
+            self.restarts.stops = RestartStops::default();
+            self.forget_membership();
+            self.version += 1;
+        }
         if let Some(stop) = self.early_move_stops.remove(&seq) {
             if !response.success {
                 self.consume_move_stop(stop, ..seq);
@@ -517,25 +621,41 @@ impl ExecutionState {
         // Check pending restart by request_seq before matching ResponseBody: failed,
         // error-body, or oversized restart responses parse as ResponseBody::Unknown,
         // and unmatched restart responses must not clobber a newer pending restart.
-        if self.pending_restart_seq == Some(response.request_seq) {
+        if self.restarts.pending.remove(&seq) {
+            let stopped_during_restart = self.restarts.stops.latest.is_some_and(|id| id >= seq);
             if response.success {
-                if !self.stopped_during_restart {
+                if !stopped_during_restart {
                     self.set_all_running();
+                } else {
+                    if self
+                        .restarts
+                        .overlap_through
+                        .is_some_and(|through| seq <= through)
+                        && self.any_thread_stopped()
+                    {
+                        // Even the last early stop could belong to the other process.
+                        self.forget_membership();
+                    } else {
+                        self.restarts.stops.retain_since(seq, &mut self.current);
+                    }
+                    self.version += 1;
                 }
+                self.restarts.overlap_through = self.restarts.pending.last().copied();
                 self.pending_execution_requests
                     .retain(|req_seq, _| req_seq.as_i64() > seq);
                 self.moves.retain(|&move_seq, _| move_seq > seq);
                 self.early_move_stops.retain(|&move_seq, _| move_seq > seq);
             }
+            if !self.restarts.in_flight() {
+                self.restarts = Restarts::default();
+            }
             tracing::debug!(
                 command = %response.command_name(),
                 success = response.success,
-                stopped_during_restart = self.stopped_during_restart,
+                stopped_during_restart,
                 state = ?self.current,
                 "Execution state after restart response"
             );
-            self.pending_restart_seq = None;
-            self.stopped_during_restart = false;
             tracing::trace!(state = ?self, "Execution state changed");
             return;
         }
@@ -730,11 +850,19 @@ impl ExecutionState {
         !seen.is_empty() || self.consume_move_stop(MoveStop::AllThreads(stopped.thread_id), ..)
     }
 
+    fn forget_membership(&mut self) {
+        self.restarts.stops.threads.clear();
+        self.current = ExecutionStatus::Unknown;
+        for pending in self.pending_execution_requests.values_mut() {
+            pending.concurrent_stopped_threads.clear();
+        }
+    }
+
     pub(super) fn track_event(&mut self, event: &Event) {
         match &event.event {
             EventKind::Stopped(stopped) => {
-                if self.pending_restart_seq.is_some() {
-                    self.stopped_during_restart = true;
+                if let Some(&through) = self.restarts.pending.last() {
+                    self.restarts.stops.record(through, stopped);
                 }
 
                 let all_stopped = stopped.all_threads_stopped.unwrap_or(false);
@@ -780,6 +908,7 @@ impl ExecutionState {
                 self.supersede_pending_requests(|_| true);
                 self.moves.clear();
                 self.early_move_stops.clear();
+                self.restarts.stops.threads.clear();
                 self.current = ExecutionStatus::Exited;
                 self.version += 1;
             }
@@ -863,6 +992,7 @@ impl ExecutionState {
     }
 
     fn mark_thread_running(&mut self, thread_id: ThreadId) {
+        self.restarts.stops.threads.remove(&thread_id);
         for pending in self.pending_execution_requests.values_mut() {
             pending.concurrent_stopped_threads.remove(&thread_id);
         }
@@ -896,6 +1026,7 @@ impl ExecutionState {
     }
 
     fn forget_thread(&mut self, thread_id: ThreadId) {
+        self.restarts.stops.threads.remove(&thread_id);
         for pending in self.pending_execution_requests.values_mut() {
             pending.concurrent_stopped_threads.remove(&thread_id);
         }
@@ -1049,6 +1180,394 @@ mod tests {
                 ..Default::default()
             }),
         })
+    }
+
+    fn restart_request(seq: i64) -> Message {
+        Message::Request(Request {
+            seq: Seq(seq),
+            command: RequestCommand::Restart(None),
+        })
+    }
+
+    #[test]
+    fn removing_rejected_restarts_never_changes_thread_membership() {
+        use crate::debug_session_tracker::restart_schedules::Step;
+        use crate::debug_session_tracker::restart_schedules::schedules;
+
+        schedules(|steps| {
+            for successes in 0..8 {
+                for all_stopped in 0..4 {
+                    let run = |include_rejections: bool| {
+                        let inner = make_test_inner();
+                        track_to(&inner, &stopped(StoppedReason::Breakpoint, 3, true));
+                        let succeeded = |seq: i64| successes & (1 << (seq - 1)) != 0;
+                        for &step in steps {
+                            match step {
+                                Step::Dispatch(seq) if include_rejections || succeeded(seq) => {
+                                    track_from(&inner, &restart_request(seq));
+                                }
+                                Step::Reply(seq) if include_rejections || succeeded(seq) => {
+                                    track_to(
+                                        &inner,
+                                        &response(seq, succeeded(seq), ResponseBody::Restart),
+                                    );
+                                }
+                                Step::Stop(tid) => {
+                                    let all = all_stopped & (1 << (tid - 1)) != 0;
+                                    track_to(&inner, &stopped(StoppedReason::Entry, tid, all));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let state = es(&inner);
+                        assert!(!state.dispatch_stamp(ReadTarget::AnyThread).resume_in_flight);
+                        state.current
+                    };
+                    assert_eq!(
+                        run(true),
+                        run(false),
+                        "{steps:?} successes={successes:b} all_stopped={all_stopped:b}"
+                    );
+                }
+            }
+        });
+    }
+
+    fn restart_events() -> [Message; 7] {
+        [
+            stopped(StoppedReason::Breakpoint, 1, false),
+            stopped(StoppedReason::Step, 2, false),
+            stopped(StoppedReason::Entry, 3, true),
+            Message::Event(Event {
+                seq: Seq(100),
+                event: EventKind::Stopped(StoppedEventBody {
+                    reason: StoppedReason::Exception,
+                    thread_id: Some(ThreadId(2)),
+                    description: Some("signal 0".into()),
+                    ..Default::default()
+                }),
+            }),
+            Message::Event(Event {
+                seq: Seq(100),
+                event: EventKind::Continued(Default::default()),
+            }),
+            Message::Event(Event {
+                seq: Seq(101),
+                event: EventKind::Continued(ContinuedEventBody {
+                    thread_id: ThreadId(2),
+                    all_threads_continued: Some(false),
+                    ..Default::default()
+                }),
+            }),
+            Message::Event(Event {
+                seq: Seq(102),
+                event: EventKind::Thread(ThreadEventBody {
+                    thread_id: ThreadId(2),
+                    reason: ThreadReason::Exited,
+                    ..Default::default()
+                }),
+            }),
+        ]
+    }
+
+    #[test]
+    fn rejecting_restarts_is_equivalent_to_never_dispatching_them() {
+        let changes = restart_events();
+        for first in &changes {
+            for second in &changes {
+                for all in [false, true] {
+                    let run = |replies: &[i64]| {
+                        let inner = make_test_inner();
+                        track_from(&inner, &continue_request(9, 3));
+                        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, all));
+                        for &seq in [10, 11].iter().take(replies.len()) {
+                            track_from(&inner, &restart_request(seq));
+                        }
+                        track_to(&inner, first);
+                        track_to(&inner, second);
+                        for &seq in replies {
+                            track_to(&inner, &response(seq, false, ResponseBody::Restart));
+                        }
+                        let before = es(&inner);
+                        track_to(&inner, &continue_response(9, true));
+                        (
+                            before.current,
+                            before.pending_execution_requests,
+                            es(&inner).current,
+                        )
+                    };
+                    let expected = run(&[]);
+                    for replies in [&[10][..], &[10, 11], &[11, 10]] {
+                        assert_eq!(
+                            run(replies),
+                            expected,
+                            "{all} {first:?} {second:?} {replies:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moving_the_success_reply_past_early_events_preserves_the_restarted_process() {
+        let events = restart_events();
+        for first in &events {
+            for second in &events {
+                for third in &events {
+                    let run = |early: bool| {
+                        let inner = make_test_inner();
+                        track_to(&inner, &stopped(StoppedReason::Breakpoint, 6, true));
+                        track_from(&inner, &restart_request(10));
+                        let success = response(10, true, ResponseBody::Restart);
+                        if early {
+                            track_to(&inner, &success);
+                        }
+                        for event in [first, second, third] {
+                            track_to(&inner, event);
+                        }
+                        if !early {
+                            track_to(&inner, &success);
+                        }
+                        es(&inner).current
+                    };
+                    assert_eq!(run(false), run(true), "{first:?} {second:?} {third:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_successful_restart_defines_which_partial_stops_survive() {
+        for accepted in [None, Some(10), Some(11)] {
+            for order in [[10, 11], [11, 10]] {
+                let inner = make_test_inner();
+                track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+                track_from(&inner, &restart_request(10));
+                track_to(&inner, &stopped(StoppedReason::Entry, 2, false));
+                track_from(&inner, &restart_request(11));
+                track_to(&inner, &stopped(StoppedReason::Step, 3, false));
+                for seq in order {
+                    track_to(
+                        &inner,
+                        &response(seq, accepted == Some(seq), ResponseBody::Restart),
+                    );
+                }
+                let state = es(&inner);
+                let attributable = |id| {
+                    state
+                        .dispatch_stamp(ReadTarget::Thread(ThreadId(id)))
+                        .attribute(&state.reply_stamp())
+                        .is_some()
+                };
+                assert_eq!(attributable(1), accepted.is_none());
+                assert_eq!(attributable(2), accepted != Some(11));
+                assert!(attributable(3));
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_restarts_do_not_merge_threads_across_processes() {
+        for replies in [[10, 11], [11, 10]] {
+            for stops_before_first_reply in 0..=2 {
+                let inner = make_test_inner();
+                track_from(&inner, &restart_request(10));
+                track_from(&inner, &restart_request(11));
+                let stops = [
+                    stopped(StoppedReason::Entry, 1, false),
+                    stopped(StoppedReason::Entry, 5, false),
+                ];
+                let (before, after) = stops.split_at(stops_before_first_reply);
+                for event in before {
+                    track_to(&inner, event);
+                }
+                track_to(&inner, &response(replies[0], true, ResponseBody::Restart));
+                for event in after {
+                    track_to(&inner, event);
+                }
+                let state = es(&inner);
+                let stamp = state.dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+                assert_eq!(stamp.attribute(&state.reply_stamp()), None);
+                track_to(&inner, &response(replies[1], true, ResponseBody::Restart));
+                assert_eq!(es(&inner).current, ExecutionStatus::Unknown);
+                track_to(&inner, &stopped(StoppedReason::Breakpoint, 7, false));
+                let state = es(&inner);
+                let attributable = |id| {
+                    state
+                        .dispatch_stamp(ReadTarget::Thread(ThreadId(id)))
+                        .attribute(&state.reply_stamp())
+                };
+                assert_eq!(attributable(1), None);
+                assert_eq!(attributable(5), None);
+                assert_eq!(attributable(7), Some(state.version()));
+            }
+        }
+    }
+
+    #[test]
+    fn one_rejection_preserves_the_only_successful_restart_stop() {
+        for replies in [[10, 11], [11, 10]] {
+            for accepted in [10, 11] {
+                let inner = make_test_inner();
+                track_from(&inner, &restart_request(10));
+                track_from(&inner, &restart_request(11));
+                track_to(&inner, &stopped(StoppedReason::Entry, 5, false));
+                for seq in replies {
+                    track_to(
+                        &inner,
+                        &response(seq, seq == accepted, ResponseBody::Restart),
+                    );
+                }
+                let state = es(&inner);
+                let stamp = state.dispatch_stamp(ReadTarget::Thread(ThreadId(5)));
+                assert_eq!(stamp.attribute(&state.reply_stamp()), Some(state.version()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_restart_cannot_link_separate_successes() {
+        for all in [false, true] {
+            for replies in [[11, 12], [12, 11]] {
+                let inner = make_test_inner();
+                track_from(&inner, &restart_request(10));
+                track_from(&inner, &restart_request(11));
+                track_to(&inner, &response(10, true, ResponseBody::Restart));
+                track_from(&inner, &restart_request(12));
+                track_to(&inner, &stopped(StoppedReason::Entry, 9, all));
+                for seq in replies {
+                    track_to(&inner, &response(seq, seq == 12, ResponseBody::Restart));
+                }
+                let state = es(&inner);
+                assert!(state.is_thread_stopped(ThreadId(9)));
+                assert_eq!(state.is_all_stopped(), all);
+            }
+        }
+    }
+
+    #[test]
+    fn losing_a_restart_cannot_leak_membership_after_the_tracked_replies_drain() {
+        let inner = make_test_inner();
+        let last = MAX_PENDING_RESTARTS as i64 + 1;
+        for seq in 1..=last {
+            track_from(&inner, &restart_request(seq));
+        }
+        for seq in 2..=last {
+            track_to(&inner, &response(seq, false, ResponseBody::Restart));
+        }
+        track_from(&inner, &restart_request(last + 1));
+        track_to(&inner, &stopped(StoppedReason::Entry, 8, false));
+        track_to(&inner, &stopped(StoppedReason::Entry, 9, false));
+        track_to(&inner, &response(1, true, ResponseBody::Restart));
+        track_to(&inner, &response(last + 1, true, ResponseBody::Restart));
+        assert_eq!(attributed_stop(&inner), None);
+        track_to(&inner, &stopped(StoppedReason::Entry, 10, true));
+        assert!(attributed_stop(&inner).is_some());
+    }
+
+    #[test]
+    fn a_third_restart_cannot_inherit_a_stop_before_its_dispatch() {
+        let inner = make_test_inner();
+        track_from(&inner, &restart_request(10));
+        track_from(&inner, &restart_request(11));
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, true));
+        track_to(&inner, &response(10, true, ResponseBody::Restart));
+        track_from(&inner, &restart_request(12));
+        track_to(&inner, &response(12, true, ResponseBody::Restart));
+        track_to(&inner, &response(11, false, ResponseBody::Restart));
+        assert!(es(&inner).is_all_running());
+    }
+
+    #[test]
+    fn a_late_resume_cannot_restore_threads_from_an_overlapping_restart() {
+        let inner = make_test_inner();
+        track_from(&inner, &restart_request(10));
+        track_from(&inner, &restart_request(11));
+        track_from(&inner, &continue_request(12, 3));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, false));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        track_to(&inner, &response(10, true, ResponseBody::Restart));
+        track_to(&inner, &stopped(StoppedReason::Entry, 5, false));
+        track_to(&inner, &response(11, true, ResponseBody::Restart));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 7, false));
+        track_to(&inner, &continue_response(12, true));
+        let state = es(&inner);
+        assert!(!state.is_thread_stopped(ThreadId(1)));
+        assert!(!state.is_thread_stopped(ThreadId(2)));
+        assert!(!state.is_thread_stopped(ThreadId(5)));
+        assert!(state.is_thread_stopped(ThreadId(7)));
+    }
+
+    #[test]
+    fn distinct_partial_stops_during_one_restart_accumulate() {
+        let inner = make_test_inner();
+        track_from(&inner, &restart_request(10));
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, false));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 5, false));
+        track_to(&inner, &response(10, true, ResponseBody::Restart));
+        let state = es(&inner);
+        assert!(state.is_thread_stopped(ThreadId(1)));
+        assert!(state.is_thread_stopped(ThreadId(5)));
+    }
+
+    #[test]
+    fn partial_stop_during_restart_replaces_previous_thread_membership() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, true));
+        track_from(&inner, &restart_request(1));
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, false));
+        track_to(&inner, &response(1, true, ResponseBody::Restart));
+        let state = es(&inner);
+        let attributable = |id| {
+            state
+                .dispatch_stamp(ReadTarget::Thread(ThreadId(id)))
+                .attribute(&state.reply_stamp())
+        };
+        assert_eq!(attributable(1), Some(state.version()));
+        assert_eq!(attributable(2), None);
+        assert!(!state.is_all_stopped());
+    }
+
+    #[test]
+    fn a_late_continue_reply_cannot_restore_pre_restart_threads() {
+        let inner = make_test_inner();
+        track_from(&inner, &continue_request(1, 1));
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 2, false));
+        track_from(&inner, &restart_request(2));
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, false));
+        track_to(&inner, &continue_response(1, true));
+        track_to(&inner, &response(2, true, ResponseBody::Restart));
+        let state = es(&inner);
+        assert!(state.is_thread_stopped(ThreadId(1)));
+        assert!(!state.is_thread_stopped(ThreadId(2)));
+    }
+
+    #[test]
+    fn a_restart_reply_cannot_retire_a_resume_dispatched_for_the_new_stop() {
+        for resume_replies_first in [false, true] {
+            let inner = make_test_inner();
+            track_from(&inner, &continue_request(1, 1));
+            track_from(&inner, &restart_request(2));
+            track_to(&inner, &stopped(StoppedReason::Entry, 1, true));
+            track_from(&inner, &continue_request(3, 1));
+            let restart = response(2, true, ResponseBody::Restart);
+            let resume = continue_response(3, true);
+            if resume_replies_first {
+                track_to(&inner, &resume);
+                track_to(&inner, &restart);
+            } else {
+                track_to(&inner, &restart);
+                assert!(
+                    es(&inner)
+                        .dispatch_stamp(ReadTarget::AllThreads)
+                        .resume_in_flight
+                );
+                track_to(&inner, &resume);
+            }
+            assert!(es(&inner).is_all_running());
+            assert!(es(&inner).pending_execution_requests.is_empty());
+        }
     }
 
     #[test]
@@ -2876,12 +3395,11 @@ mod tests {
         assert!(matches!(failed_restart.body, ResponseBody::Unknown(_)));
         track_to(&inner, &Message::Response(failed_restart));
 
-        assert_eq!(es(&inner).pending_restart_seq, None);
-        assert!(!es(&inner).stopped_during_restart);
+        assert!(es(&inner).restarts.pending.is_empty());
         assert!(es(&inner).is_all_stopped());
 
         track_to(&inner, &stopped(StoppedReason::Step, 1, true));
-        assert!(!es(&inner).stopped_during_restart);
+        assert!(es(&inner).restarts.pending.is_empty());
 
         track_from(
             &inner,
@@ -2901,6 +3419,62 @@ mod tests {
             }),
         );
         assert!(es(&inner).is_all_running());
+    }
+
+    #[test]
+    fn losing_an_unanswered_restart_does_not_restore_the_previous_stop() {
+        let inner = make_test_inner();
+        track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+        for seq in 0..=MAX_PENDING_RESTARTS as i64 {
+            track_from(&inner, &restart_request(seq));
+        }
+        assert_eq!(es(&inner).restarts.pending.len(), MAX_PENDING_RESTARTS);
+        for seq in 1..=MAX_PENDING_RESTARTS as i64 {
+            track_to(&inner, &response(seq, false, ResponseBody::Restart));
+        }
+        assert!(!es(&inner).is_all_stopped());
+        track_to(&inner, &stopped(StoppedReason::Entry, 1, true));
+        assert!(es(&inner).is_all_stopped());
+    }
+
+    #[test]
+    fn restart_rejections_never_hide_an_earlier_success() {
+        for replies in [[10, 11], [11, 10]] {
+            for succeeded in [None, Some(10), Some(11)] {
+                let inner = make_test_inner();
+                track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, true));
+                track_from(&inner, &restart_request(10));
+                track_from(&inner, &restart_request(11));
+                for seq in replies {
+                    track_to(
+                        &inner,
+                        &response(seq, succeeded == Some(seq), ResponseBody::Restart),
+                    );
+                }
+                let state = es(&inner);
+                assert_eq!(
+                    state.is_all_running(),
+                    succeeded.is_some(),
+                    "{replies:?} {succeeded:?}"
+                );
+                assert_eq!(state.is_all_stopped(), succeeded.is_none());
+                assert!(!state.dispatch_stamp(ReadTarget::AnyThread).resume_in_flight);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fully_superseded_resume_no_longer_blocks_inspection() {
+        let inner = make_test_inner();
+        track_from(&inner, &continue_request(1, 1));
+        for all in [false, true] {
+            track_to(&inner, &stopped(StoppedReason::Breakpoint, 1, all));
+            let state = es(&inner);
+            let stamp = state.dispatch_stamp(ReadTarget::Thread(ThreadId(1)));
+            assert_eq!(stamp.attribute(&state.reply_stamp()).is_some(), all);
+        }
+        track_to(&inner, &continue_response(1, true));
+        assert!(es(&inner).is_all_stopped());
     }
 
     #[test]
@@ -2939,8 +3513,7 @@ mod tests {
                 body: ResponseBody::Restart,
             }),
         );
-        assert_eq!(es(&inner).pending_restart_seq, Some(Seq(21)));
-        assert!(es(&inner).stopped_during_restart);
+        assert!(es(&inner).restarts.pending.contains(&21));
         assert!(es(&inner).is_all_stopped());
 
         track_to(
@@ -2953,8 +3526,11 @@ mod tests {
                 body: ResponseBody::Restart,
             }),
         );
-        assert_eq!(es(&inner).pending_restart_seq, None);
-        assert!(es(&inner).is_all_stopped());
+        assert!(es(&inner).restarts.pending.is_empty());
+        assert_eq!(es(&inner).current, ExecutionStatus::Unknown);
+        track_to(&inner, &stopped(StoppedReason::Entry, 5, false));
+        assert!(!es(&inner).is_thread_stopped(ThreadId(1)));
+        assert!(es(&inner).is_thread_stopped(ThreadId(5)));
     }
 
     #[test]

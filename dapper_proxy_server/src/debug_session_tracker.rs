@@ -4,6 +4,7 @@
 // LICENSE file in the root directory of this source tree.
 
 mod breakpoint_state;
+mod drain;
 mod exception_filter_state;
 mod execution_state;
 
@@ -12,6 +13,8 @@ pub use execution_state::ReadTarget;
 pub use execution_state::ReplyStamp;
 mod history_writer;
 mod output_state;
+#[cfg(test)]
+mod restart_schedules;
 mod tracker_inner;
 
 use std::sync::Arc;

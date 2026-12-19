@@ -23,7 +23,7 @@ rmcp = { version = "3.11.0", features = ["client", "macros", "schemars", "server
 schemars = { version = "1.2.3", features = ["indexmap2"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 strum = { version = "0.28.0", features = ["derive"] }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.54.2", features = ["full", "test-util", "tracing"] }
 tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 
 [dev-dependencies]

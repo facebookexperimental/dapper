@@ -24,7 +24,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full", "test-util", "tracing"] }
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }
 tonic = { version = "0.14.9", features = ["codegen", "router", "transport"], default-features = false }
-tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 indexmap = { version = "2.15.0", features = ["serde"] }

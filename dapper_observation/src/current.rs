@@ -285,7 +285,7 @@ mod tests {
     use dapper_session::observation::inspection::Inspection;
 
     use super::*;
-    use crate::observation::history::History;
+    use crate::history::History;
 
     #[test]
     fn active_calls_outlive_eviction_but_not_their_own_completion() {

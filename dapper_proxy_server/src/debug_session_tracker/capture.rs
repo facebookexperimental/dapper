@@ -7,12 +7,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use dapper_access::Policy;
+use dapper_observation::Observation;
+use dapper_observation::Publisher;
+use dapper_observation::Reader;
 use dapper_session::SessionId;
 use dapper_session::observation::CallId;
-
-use crate::observation::Observation;
-use crate::observation::Publisher;
-use crate::observation::Reader;
 
 pub(crate) struct Capture {
     pub(crate) policy: Policy,

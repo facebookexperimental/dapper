@@ -5,20 +5,15 @@
 
 //! Read-only evidence from a debug session. No adapter or control-plane handles.
 
-mod current;
-mod feed;
-mod history;
-
-pub use current::Current;
+pub use dapper_observation::Current;
+pub use dapper_observation::Cursor;
+pub use dapper_observation::Entry;
 pub use dapper_observation::Evidence;
 pub use dapper_observation::Execution;
 pub use dapper_observation::Observation;
 pub use dapper_observation::Origin;
 pub use dapper_observation::Read;
+pub use dapper_observation::ReadError;
+pub use dapper_observation::Reader;
+pub use dapper_observation::Snapshot;
 pub use dapper_observation::StopReason;
-pub(crate) use feed::Publisher;
-pub use feed::Reader;
-pub use feed::Snapshot;
-pub use history::Cursor;
-pub use history::Entry;
-pub use history::ReadError;

@@ -591,6 +591,8 @@ dependencies = [
  "dapper_access",
  "dapper_dap_protocol",
  "dapper_session",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

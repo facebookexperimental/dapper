@@ -107,6 +107,9 @@ struct Input {
 impl Publisher {
     /// Start a fresh run. The last producer closing drains at most one bounded
     /// queue; readers cannot keep the worker alive.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime because the feed spawns a worker.
     pub fn start(session: SessionId) -> Self {
         Self::with_capacity(session, 128)
     }
@@ -257,7 +260,7 @@ mod tests {
     use dapper_session::observation::Labels;
 
     use super::*;
-    use crate::observation::Execution;
+    use crate::Execution;
 
     fn stopped(version: u64) -> Execution {
         Execution {

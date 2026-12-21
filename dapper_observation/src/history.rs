@@ -180,9 +180,9 @@ mod tests {
         use dapper_session::observation::inspection::Inspection;
         use dapper_session::observation::inspection::ReadRequest;
 
-        use crate::observation::Evidence;
-        use crate::observation::Execution;
-        use crate::observation::Read;
+        use crate::Evidence;
+        use crate::Execution;
+        use crate::Read;
         let request = ReadRequest::Threads;
         let body = ResponseBody::Threads(ThreadsResponseBody {
             threads: (0..32)

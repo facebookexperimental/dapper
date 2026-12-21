@@ -585,6 +585,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dapper_observation"
+version = "0.1.0"
+dependencies = [
+ "dapper_access",
+ "dapper_dap_protocol",
+ "dapper_session",
+]
+
+[[package]]
 name = "dapper_proxy_server"
 version = "0.1.0"
 dependencies = [
@@ -592,6 +601,7 @@ dependencies = [
  "dapper_access",
  "dapper_config",
  "dapper_dap_protocol",
+ "dapper_observation",
  "dapper_session",
  "dapper_tracing",
  "libc",

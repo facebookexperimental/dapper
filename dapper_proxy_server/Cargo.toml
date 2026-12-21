@@ -12,6 +12,7 @@ anyhow = "1.0.105"
 dapper_access = { path = "../dapper_access" }
 dapper_config = { path = "../dapper_config" }
 dapper_dap_protocol = { path = "../dapper_dap_protocol" }
+dapper_observation = { path = "../dapper_observation" }
 dapper_session = { path = "../dapper_session" }
 dapper_tracing = { path = "../dapper_tracing" }
 libc = "0.2.191"

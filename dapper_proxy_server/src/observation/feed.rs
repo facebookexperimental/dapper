@@ -9,9 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use dapper_access::Policy;
 use dapper_session::SessionId;
-use dapper_session::observation::CallId;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc;
@@ -27,9 +25,8 @@ use super::history::ReadError;
 #[derive(Clone)]
 pub struct Reader(Arc<Shared>);
 
-pub struct Capture {
-    pub policy: Policy,
-    next_call: AtomicU64,
+/// The only write end of a new feed. Publish only policy-filtered observations.
+pub struct Publisher {
     sender: mpsc::Sender<Input>,
     shared: Arc<Shared>,
     started: Instant,
@@ -107,23 +104,14 @@ struct Input {
     observation: Observation,
 }
 
-// Never include captured labels or program data in tracker diagnostics.
-impl std::fmt::Debug for Capture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Capture")
-            .field("policy", &self.policy)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Capture {
-    /// Start only for opted-in debug sessions. The last producer closing drains
-    /// at most one bounded queue; readers cannot keep the worker alive.
-    pub fn start(session: SessionId, policy: Policy) -> Self {
-        Self::with_capacity(session, policy, 128)
+impl Publisher {
+    /// Start a fresh run. The last producer closing drains at most one bounded
+    /// queue; readers cannot keep the worker alive.
+    pub fn start(session: SessionId) -> Self {
+        Self::with_capacity(session, 128)
     }
 
-    fn with_capacity(session: SessionId, policy: Policy, capacity: usize) -> Self {
+    fn with_capacity(session: SessionId, capacity: usize) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
         let shared = Arc::new(Shared {
             view: RwLock::new(View {
@@ -141,18 +129,13 @@ impl Capture {
         });
         tokio::spawn(shared.clone().consume(receiver));
         Self {
-            policy,
-            next_call: AtomicU64::new(1),
             sender,
             shared,
             started: Instant::now(),
         }
     }
 
-    pub(crate) fn next_call(&self) -> CallId {
-        CallId(self.next_call.fetch_add(1, Ordering::Relaxed))
-    }
-
+    /// Subscribe without sharing the right to publish or close the feed.
     pub fn reader(&self) -> Reader {
         Reader(self.shared.clone())
     }
@@ -334,8 +317,8 @@ mod tests {
         assert_eq!(end.lost, 2);
     }
 
-    fn single_slot() -> (Capture, Reader) {
-        let producer = Capture::with_capacity(SessionId::generate(), Policy::UNRESTRICTED, 1);
+    fn single_slot() -> (Publisher, Reader) {
+        let producer = Publisher::with_capacity(SessionId::generate(), 1);
         let reader = producer.reader();
         (producer, reader)
     }
@@ -480,8 +463,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publishers_for_the_same_debug_session_have_independent_runs() {
+        let session = SessionId::generate();
+        let first = Publisher::start(session.clone());
+        let second = Publisher::start(session);
+        let reader = first.reader();
+        let before = reader.latest().await;
+        let other = second.reader();
+        let initial = other.latest().await;
+        second.publish(start(1));
+        let active = other.changed(&initial).await;
+        assert_eq!(active.current.active.len(), 1);
+        assert!(matches!(
+            reader.after(&active.position, 1, 4096).await,
+            Err(ReadError::WrongRun)
+        ));
+        drop(second);
+        assert!(other.changed(&active).await.closed);
+        let unchanged = reader.latest().await;
+        assert_eq!(unchanged.position, before.position);
+        assert!(!unchanged.closed);
+    }
+
+    #[tokio::test]
     async fn readers_do_not_own_producers_or_advance_one_another() {
-        let producer = Capture::start(SessionId::generate(), Policy::UNRESTRICTED);
+        let producer = Publisher::start(SessionId::generate());
         let reader = producer.reader();
         let initial = reader.latest().await;
         producer.publish(start(1));

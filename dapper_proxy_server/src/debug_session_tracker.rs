@@ -4,6 +4,7 @@
 // LICENSE file in the root directory of this source tree.
 
 mod breakpoint_state;
+mod capture;
 mod drain;
 mod exception_filter_state;
 mod execution_state;
@@ -25,6 +26,7 @@ use std::sync::PoisonError;
 pub use breakpoint_state::BreakpointDiff;
 pub(crate) use breakpoint_state::breakpoints_with_fallback;
 pub(crate) use breakpoint_state::resolved_source_path;
+use capture::Capture;
 use dapper_access::Operation;
 use dapper_access::Policy;
 use dapper_config::DapperConfig;
@@ -55,7 +57,6 @@ use tokio::sync::watch;
 use tracker_inner::DebugSessionTrackerInner;
 
 use crate::dapper_event::DapperEvent;
-use crate::observation::Capture;
 use crate::observation::Origin;
 use crate::observation::Reader;
 use crate::stop_policy;

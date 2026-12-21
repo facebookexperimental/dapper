@@ -14,7 +14,7 @@ dapper_control_api = { path = "../dapper_control_api" }
 dapper_dap_protocol = { path = "../dapper_dap_protocol" }
 dapper_proxy_server = { path = "../dapper_proxy_server" }
 dapper_session = { path = "../dapper_session" }
-tokio = { version = "1.54.2", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]

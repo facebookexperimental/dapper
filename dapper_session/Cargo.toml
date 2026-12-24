@@ -21,6 +21,6 @@ schemars = { version = "1.2.3", features = ["indexmap2"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 strum = { version = "0.28.0", features = ["derive"] }
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 uuid = { version = "1.30.0", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }

@@ -17,7 +17,7 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_with = { version = "3.25.0", features = ["base64", "hex", "json"] }
 strum = { version = "0.28.0", features = ["derive"] }
 subtle = "2.6"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 [dev-dependencies]
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }

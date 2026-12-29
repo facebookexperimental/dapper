@@ -27,6 +27,6 @@ tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 dapper_access = { path = "../dapper_access" }
 tracing-subscriber = { version = "0.3.24", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }

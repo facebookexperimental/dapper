@@ -187,7 +187,7 @@ checksum = "7b8a07831e6b0d9038b116b052b6534bfb96d7a2363c77dcb3a141368bec7b42"
 dependencies = [
  "darling 0.24.1",
  "ident_case",
- "prettyplease 0.3.0",
+ "prettyplease 0.3.2",
  "proc-macro2",
  "quote",
  "syn 3.0.12",
@@ -1644,9 +1644,9 @@ dependencies = [
 
 [[package]]
 name = "prettyplease"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+checksum = "34578cb2432d558ff01ef44f21674a72cdce9992b1ee50048d0f27c8f7ffdf40"
 dependencies = [
  "proc-macro2",
  "syn 3.0.12",
@@ -1695,7 +1695,7 @@ dependencies = [
  "log",
  "multimap",
  "petgraph",
- "prettyplease 0.3.0",
+ "prettyplease 0.3.2",
  "prost",
  "prost-types",
  "pulldown-cmark",
